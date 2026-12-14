@@ -1,0 +1,23 @@
+# Rust build artifacts
+target/
+
+# Android / Gradle build outputs & local SDK paths
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Compiled native shared libs (rebuilt by cargo build + llvm-strip)
+# Keep jniLibs tracked if you distribute pre-stripped libs, or uncomment below:
+# android/app/src/main/jniLibs/
+
+# Editor & OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

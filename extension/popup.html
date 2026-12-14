@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lucent &amp; Tidewater</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="hdr">
+      <div class="brand">
+        <img id="extIcon" src="icons/icon48.png" alt="Logo" />
+        <div>
+          <h1>Lucent &amp; Tidewater</h1>
+          <p id="tabStatus">Spotify Desktop Extension</p>
+        </div>
+      </div>
+      <button id="openSpBtn" class="open-btn" type="button">Open Spotify</button>
+    </header>
+
+    <section id="npCard" class="card np-card hidden">
+      <img id="npCover" class="np-cover" alt="" />
+      <div class="np-meta">
+        <div id="npTitle" class="np-title">Not playing</div>
+        <div id="npArtist" class="np-artist">Tap a song on Spotify</div>
+      </div>
+      <div class="np-ctls">
+        <button id="prevBtn" type="button" title="Previous" aria-label="Previous">&#9664;&#9664;</button>
+        <button id="ppBtn" type="button" class="pp" title="Play / Pause" aria-label="Play or Pause">&#9654;</button>
+        <button id="nextBtn" type="button" title="Next" aria-label="Next">&#9654;&#9654;</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-title">Desktop Interface</div>
+      <div class="mode-grid" role="group" aria-label="Desktop Interface">
+        <button class="mode-btn" type="button" data-mode="tidewater">Tidewater (New UI)</button>
+        <button class="mode-btn" type="button" data-mode="normal">Spotify Normal UI</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-title">Quick Controls</div>
+      <div class="row">
+        <div>
+          <strong>Ad &amp; Upsell Blocker</strong>
+          <small>Blocks audio ads, promos &amp; trackers</small>
+        </div>
+        <button id="adBlockTg" type="button" class="toggle" aria-pressed="true"></button>
+      </div>
+      <div class="row">
+        <div>
+          <strong>Dark Mode</strong>
+          <small>Toggle dark or frosted light theme</small>
+        </div>
+        <button id="darkTg" type="button" class="toggle" aria-pressed="true"></button>
+      </div>
+      <div class="quick-actions">
+        <button id="shufBtn" type="button" class="pill-btn">Shuffle: Off</button>
+        <button id="fsBtn" type="button" class="pill-btn">Full Screen</button>
+        <button id="queueBtn" type="button" class="pill-btn">Queue</button>
+        <button id="eqBtn" type="button" class="pill-btn">Equalizer &amp; FX</button>
+        <button id="lyrBtn" type="button" class="pill-btn">Lyrics Menu</button>
+        <button id="settingsBtn" type="button" class="pill-btn">Settings</button>
+      </div>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,85 @@
+{
+  "manifest_version": 3,
+  "name": "Lucent & Tidewater for Spotify",
+  "version": "2.1.0",
+  "description": "Tidewater desktop 3-column UI & Ad-Blocked Spotify Normal UI with synced multi-provider lyrics, equalizer, offline downloads, and fullscreen mode.",
+  "icons": {
+    "48": "icons/icon48.png",
+    "96": "icons/icon96.png",
+    "128": "icons/icon128.png",
+    "192": "icons/icon192.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Chordly for Spotify",
+    "default_icon": {
+      "48": "icons/icon48.png",
+      "96": "icons/icon96.png"
+    }
+  },
+  "permissions": [
+    "storage",
+    "declarativeNetRequest",
+    "downloads",
+    "alarms",
+    "notifications"
+  ],
+  "host_permissions": [
+    "https://open.spotify.com/*",
+    "https://accounts.spotify.com/*",
+    "https://*.spotify.com/*",
+    "https://lrclib.net/*",
+    "https://lyrics.kugou.com/*",
+    "https://music.163.com/*",
+    "https://api.lyrics.ovh/*",
+    "https://p.scdn.co/*",
+    "https://i.scdn.co/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "spotify_ads",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://open.spotify.com/*"
+      ],
+      "js": [
+        "page_bridge.js",
+        "player_ui.js",
+        "desktop_ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://open.spotify.com/*"
+      ],
+      "js": [
+        "content_bridge.js"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icons/spotify.png",
+        "icons/lucent.png"
+      ],
+      "matches": [
+        "https://open.spotify.com/*"
+      ]
+    }
+  ]
+}

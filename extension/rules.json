@@ -1,0 +1,152 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||adeventtracker.spotify.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "ping", "script", "image", "sub_frame", "other"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||pixel.spotify.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "ping", "script", "image", "other"]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||spclient.wg.spotify.com/ads/",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "media", "other"]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||spclient.wg.spotify.com/ad-logic/",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 5,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||doubleclick.net^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "script", "image", "sub_frame", "media", "other"]
+    }
+  },
+  {
+    "id": 6,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googlesyndication.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "script", "image", "sub_frame", "other"]
+    }
+  },
+  {
+    "id": 7,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googleadservices.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "script", "image", "sub_frame", "other"]
+    }
+  },
+  {
+    "id": 8,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||audio-ak.spotify.com/ad/",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 9,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||audio-fa.scdn.co/ad",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 10,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||log2.spotify.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "ping", "other"]
+    }
+  },
+  {
+    "id": 11,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||adstudio-assets.scdn.co^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 12,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||ads-fa.scdn.co^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 13,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||ads-fa.spotify.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 14,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||video-fa.scdn.co/ad",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 15,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||adeventtracker*.spotify.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "ping", "script", "other"]
+    }
+  }
+]

@@ -1,0 +1,8 @@
+[target.aarch64-linux-android]
+linker = "C:/Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"
+ar = "C:/Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+
+[env]
+WRY_ANDROID_PACKAGE = "com.spotifybrowser.app"
+WRY_ANDROID_LIBRARY = "spotify_browser"
+WRY_ANDROID_KOTLIN_FILES_OUT_DIR = { value = "android/app/src/main/kotlin/com/spotifybrowser/app", relative = true }

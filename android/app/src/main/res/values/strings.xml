@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lucent</string>
+    <string name="app_name_spotify">Spotify</string>
+    <string name="app_name_lucent">Lucent</string>
+    <string name="widget_description">Music player controls and live synced lyric preview</string>
+    <string name="quick_tile_label">Play / Pause</string>
+    <string name="shortcut_search">Search</string>
+    <string name="shortcut_library">Your Library</string>
+    <string name="shortcut_stats">Listening Stats</string>
+</resources>
