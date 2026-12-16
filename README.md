@@ -213,7 +213,7 @@ Works out of the box on **Debian / Ubuntu / Linux Mint / Pop!_OS (`apt`)**, **Fe
 
 1. Clone the repository and run the Linux installer:
    ```bash
-   git clone https://github.com/<your-username>/Lucent-Music-player.git
+   git clone https://github.com/DG181/Lucent-Spotify-web
    cd Lucent-Music-player
    chmod +x linux/build_linux.sh
    ./linux/build_linux.sh
