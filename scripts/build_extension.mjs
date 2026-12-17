@@ -36,7 +36,6 @@ const iconCopies = [
   [path.join(RES_DIR, 'drawable-nodpi', 'brand_preview_lucent.png'), path.join(ICONS_DIR, 'icon128.png'), 128],
   [path.join(RES_DIR, 'mipmap-xxxhdpi', 'ic_launcher_lucent.png'), path.join(ICONS_DIR, 'icon192.png'), 192],
   [path.join(RES_DIR, 'drawable-nodpi', 'brand_preview_lucent.png'), path.join(ICONS_DIR, 'lucent.png'), 128],
-  [path.join(RES_DIR, 'drawable-nodpi', 'brand_preview_spotify.png'), path.join(ICONS_DIR, 'spotify.png'), 128],
 ];
 for (const [src, dest, expectedPx] of iconCopies) {
   assert.ok(fs.existsSync(src), `Missing icon asset: ${src}`);
@@ -45,6 +44,10 @@ for (const [src, dest, expectedPx] of iconCopies) {
   assert.equal(sz.width, expectedPx, `${path.basename(dest)} width ${expectedPx}`);
   assert.equal(sz.height, expectedPx, `${path.basename(dest)} height ${expectedPx}`);
 }
+const spotifyIconPath = path.join(ICONS_DIR, 'spotify.png');
+assert.ok(fs.existsSync(spotifyIconPath), `Missing spotify icon: ${spotifyIconPath}`);
+const spotifyIconSz = readPngSize(spotifyIconPath);
+assert.ok(spotifyIconSz.width >= 128 && spotifyIconSz.height >= 128, 'spotify.png must be at least 128x128');
 
 // 3. Validate manifest.json, rules.json, and JS files
 const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));

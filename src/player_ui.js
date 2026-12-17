@@ -104,6 +104,17 @@
     trackSwitchTs: 0,
     userSeekTs: 0,
     mediaEls: new Set(),
+    canvasUrls: new Map(),
+    canvasBlobs: new Map(),
+    freeVideoUrls: new Map(),
+    freeVideoPending: new Set(),
+    _activeCanvasBlobUrl: '',
+    _npvTriggered: false,
+    _lastCanvasGqlUri: '',
+    _npvRetryCount: 0,
+    _npvLastAttemptTs: 0,
+    _trackCanvasKey: '',
+    _staleCanvasVideoMap: new WeakMap(),
     streamerPlayer: null,
   };
 
@@ -156,6 +167,7 @@
     const toggleNode = (node) => {
       if (!node || (node.dataset && node.dataset.mpLocal === '1')) return;
       try {
+        const isWiredMaster = Boolean(typeof masterGainNode !== 'undefined' && masterGainNode && typeof wiredMediaMap !== 'undefined' && wiredMediaMap.get(node));
         if (mute) {
           if (node.dataset && node.dataset.mpAdMuted !== '1') {
             node.dataset.mpAdMuted = '1';
@@ -170,14 +182,25 @@
           delete node.dataset.mpAdMuted;
           delete node.dataset.mpPrevMuted;
           delete node.dataset.mpPrevVol;
-          node.muted = prevMuted;
-          const isWiredMaster = Boolean(typeof masterGainNode !== 'undefined' && masterGainNode && typeof wiredMediaMap !== 'undefined' && wiredMediaMap.get(node));
+          // Only restore muted=false when unmuting after adBlock (never leave a real track stuck muted)
+          node.muted = Boolean(prevMuted && prevVol === 0);
           if (isWiredMaster) {
             try { node.volume = 1; } catch { }
-          } else if (isFinite(prevVol) && prevVol >= 0 && prevVol <= 1) {
+          } else if (isFinite(prevVol) && prevVol > 0 && prevVol <= 1) {
             try { node.volume = prevVol; } catch { }
+          } else {
+            try { node.volume = Math.max(0.05, Math.min(1, Number(PR.vol ?? 1))); } catch { }
           }
           try { node.playbackRate = S.speed || 1; } catch { }
+        } else {
+          // Recover any non-local media element left muted or sped up across element swap/recreation
+          if (node.muted) node.muted = false;
+          if (!isWiredMaster && node.volume === 0 && Number(PR.vol ?? 1) > 0) {
+            try { node.volume = Math.max(0.05, Math.min(1, Number(PR.vol ?? 1))); } catch { }
+          }
+          if (node.playbackRate && node.playbackRate > 2) {
+            try { node.playbackRate = S.speed || 1; } catch { }
+          }
         }
       } catch { }
     };
@@ -258,12 +281,16 @@
     if (lower.startsWith('https://open.spotify.com/__local_audio/')) return false;
     if (lower.includes('accounts.spotify.com') || lower.includes('recaptcha') || lower.includes('/license') || lower.includes('widevine') || lower.includes('/storage-resolve/') || lower.includes('/track-playback/')) return false;
     if (isSpotifyAdAudioUrl(lower)) return true;
-    if (/^https?:\/\/(?:[a-z0-9-]+-spclient\.spotify\.com|spclient\.wg\.spotify\.com)\/(?:ads|ad-logic|ads-[a-z0-9-]+|sponsorship[a-z0-9-]*|ad-play)(?:\/|\?|$)/i.test(lower)) {
+    if (/^https?:\/\/(?:[a-z0-9-]+-spclient\.spotify\.com|spclient\.wg\.spotify\.com)\/(?:ads|ad-logic|ads-[a-z0-9-]+|ad-break|sponsorship[a-z0-9-]*|ad-play)(?:\/|\?|$)/i.test(lower)) {
       return true;
     }
-    if (/^https?:\/\/(?:adeventmetrics|adeventtracker|ads|ads-fa|pixel|log2)[a-z0-9.-]*\.(?:spotify\.com|scdn\.co)\//i.test(lower)) {
+    if (/^https?:\/\/(?:[a-z0-9-]+\.)?(?:cookielaw\.org|onetrust\.com)\//i.test(lower) || lower.includes('/otsdkstub')) {
       return true;
     }
+    if (/^https?:\/\/(?:adeventmetrics|adeventtracker|ads|ads-fa|adstudio-assets|pixel|log2)[a-z0-9.-]*\.(?:spotify\.com|scdn\.co)\//i.test(lower)) {
+      return true;
+    }
+    if (/^https?:\/\/video-fa\.scdn\.co\/ad/i.test(lower)) return true;
     return /(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|moatads\.com|2mdn\.net|amazon-adsystem\.com|scorecardresearch\.com|demdex\.net|adnxs\.com|pubmatic\.com|rubiconproject\.com)/i.test(lower);
   }
 
@@ -300,6 +327,45 @@
       data.home.sectionContainer.sections.items = filterList(data.home.sectionContainer.sections.items);
     }
     return { data, changed };
+  }
+
+  function collectCanvasUrlsFromPayload(node, depth = 0, ctxUri = '') {
+    if (!node || typeof node !== 'object' || depth > 7) return;
+    try {
+      const nextUri = (typeof node.uri === 'string' && node.uri.startsWith('spotify:track:'))
+        ? node.uri
+        : ((typeof node.trackUri === 'string' && node.trackUri.startsWith('spotify:track:')) ? node.trackUri : ctxUri);
+      const cvUrl = (typeof node.canvas?.url === 'string' && node.canvas.url)
+        || (typeof node.canvasUrl === 'string' && node.canvasUrl)
+        || (typeof node['canvas.url'] === 'string' && node['canvas.url'])
+        || (typeof node.metadata?.['canvas.url'] === 'string' && node.metadata['canvas.url'])
+        || ((typeof node.url === 'string' && node.url.includes('canvaz.scdn.co')) ? node.url : '');
+      if (cvUrl) {
+        const key = nextUri || (SP_MEDIA.liveMeta?.uri || getCurrentTrack()?.uri || '');
+        if (key) {
+          SP_MEDIA.canvasUrls.set(key, cvUrl);
+          const tid = key.split(':').pop();
+          if (tid) SP_MEDIA.canvasUrls.set(tid, cvUrl);
+        } else {
+          SP_MEDIA.canvasUrls.set('__latest__', cvUrl);
+        }
+        if (SP_MEDIA.canvasUrls.size > 80) {
+          const firstKey = SP_MEDIA.canvasUrls.keys().next().value;
+          if (firstKey) SP_MEDIA.canvasUrls.delete(firstKey);
+        }
+      }
+      if (Array.isArray(node)) {
+        for (let i = 0; i < Math.min(node.length, 40); i++) {
+          collectCanvasUrlsFromPayload(node[i], depth + 1, nextUri);
+        }
+      } else {
+        const keys = Object.keys(node);
+        for (let i = 0; i < Math.min(keys.length, 40); i++) {
+          const val = node[keys[i]];
+          if (val && typeof val === 'object') collectCanvasUrlsFromPayload(val, depth + 1, nextUri);
+        }
+      }
+    } catch { }
   }
 
   function inspectHeaders(headersLike) {
@@ -429,8 +495,9 @@
           if (
             bodyStr &&
             PR.adBlock !== false &&
-            method === 'POST' &&
-            String(reqUrl).split('?')[0].endsWith('/track-playback/v1/devices')
+            (method === 'POST' || method === 'PUT') &&
+            (String(reqUrl).split('?')[0].endsWith('/track-playback/v1/devices') ||
+              /\/(?:connect-state|track-playback)\/v1\/devices(?:\/|\?|$)/i.test(String(reqUrl)))
           ) {
             bodyStr = stripAdFormatsFromDeviceReg(bodyStr);
           }
@@ -516,6 +583,17 @@
                 : { ok: true, status: 200, json: async () => ({ ads: [], ad_slots: [], slots: [], enabled: false }), text: async () => '{}' }
             );
           }
+          if (
+            PR.adBlock !== false &&
+            init &&
+            typeof init.body === 'string' &&
+            /\/(?:connect-state|track-playback)\/v1\/devices(?:\/|\?|$)/i.test(reqUrl)
+          ) {
+            const stripped = stripAdFormatsFromDeviceReg(init.body);
+            if (stripped !== init.body) {
+              init = Object.assign({}, init, { body: stripped });
+            }
+          }
           if (reqUrl && pageWin.AndroidMedia && typeof pageWin.AndroidMedia.proxyFetch === 'function' &&
               /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.spotify\.com\/(?:connect-state|track-playback)\/v1\//i.test(reqUrl)) {
             return proxyFetchViaNative(reqUrl, input, init);
@@ -552,6 +630,7 @@
                     if (ps && ps.track) {
                       SP_MEDIA.lastConnectState = ps;
                       SP_MEDIA.lastConnectTs = Date.now();
+                      collectCanvasUrlsFromPayload(ps.track, 0, ps.track.uri || '');
                       if (PR.adBlock !== false && isSpotifyAdData({ uri: ps.track?.uri, track: ps.track, meta: ps.track?.metadata })) {
                         handleSpotifyAudioAds(true, ps.track?.uri || '');
                       }
@@ -560,23 +639,33 @@
                   }).catch(() => { });
                 }
               }).catch(() => { });
+            } else if ((reqUrl.includes('canvaz.scdn.co') || /\/canvaz(?:-cache)?\//i.test(reqUrl)) && !isSpotifyAdRequestUrl(reqUrl)) {
+              const curTrackUri = getCurrentTrack()?.uri || '';
+              const stTrackUri = SP_MEDIA.lastConnectState?.track?.uri || '';
+              const notSwitching = !SP_MEDIA.trackSwitchTs || (Date.now() - SP_MEDIA.trackSwitchTs) > 1200;
+              if (notSwitching && curTrackUri && (!stTrackUri || stTrackUri === curTrackUri) && (reqUrl.includes('canvaz.scdn.co') || /\.mp4(?:$|\?)/i.test(reqUrl))) {
+                collectCanvasUrlsFromPayload({ url: reqUrl }, 0, curTrackUri);
+              }
             } else if (PR.adBlock !== false && isSpotifyAdRequestUrl(reqUrl) && typeof Response === 'function') {
               return Promise.resolve(new Response('{"ads":[],"ad_slots":[],"slots":[],"enabled":false}', {
                 status: 200,
                 statusText: 'OK',
                 headers: { 'content-type': 'application/json' },
               }));
-            } else if (PR.adBlock !== false && reqUrl.includes('/pathfinder/') && p && typeof p.then === 'function' && typeof Response === 'function') {
+            } else if (reqUrl.includes('/pathfinder/') && p && typeof p.then === 'function' && typeof Response === 'function') {
               return p.then((res) => {
                 if (!res || !res.ok || typeof res.clone !== 'function') return res;
                 return res.clone().json().then((data) => {
-                  const resObj = filterPathfinderAdPayload(data);
-                  if (resObj.changed) {
-                    return new Response(JSON.stringify(resObj.data), {
-                      status: res.status,
-                      statusText: res.statusText,
-                      headers: { 'content-type': 'application/json' },
-                    });
+                  collectCanvasUrlsFromPayload(data);
+                  if (PR.adBlock !== false) {
+                    const resObj = filterPathfinderAdPayload(data);
+                    if (resObj.changed) {
+                      return new Response(JSON.stringify(resObj.data), {
+                        status: res.status,
+                        statusText: res.statusText,
+                        headers: { 'content-type': 'application/json' },
+                      });
+                    }
                   }
                   return res;
                 }).catch(() => res);
@@ -627,14 +716,36 @@
           } catch { }
           return origSetHeader.apply(this, arguments);
         };
-        const sendWrap = origSend ? function patchedSend() {
+        const sendWrap = origSend ? function patchedSend(bodyArg) {
           try {
             const u = String(this._mpUrl || '');
+            if (PR.adBlock !== false && isSpotifyAdRequestUrl(u)) {
+              Object.defineProperty(this, 'readyState', { configurable: true, value: 4 });
+              Object.defineProperty(this, 'status', { configurable: true, value: 200 });
+              Object.defineProperty(this, 'responseText', { configurable: true, value: '{"ads":[],"ad_slots":[],"slots":[],"enabled":false}' });
+              Object.defineProperty(this, 'response', { configurable: true, value: '{"ads":[],"ad_slots":[],"slots":[],"enabled":false}' });
+              Promise.resolve().then(() => {
+                try { this.dispatchEvent?.(new Event('readystatechange')); } catch { }
+                try { this.dispatchEvent?.(new Event('load')); } catch { }
+              });
+              return;
+            }
+            if (
+              PR.adBlock !== false &&
+              typeof bodyArg === 'string' &&
+              /\/(?:connect-state|track-playback)\/v1\/devices(?:\/|\?|$)/i.test(u)
+            ) {
+              const strippedXhr = stripAdFormatsFromDeviceReg(bodyArg);
+              if (strippedXhr !== bodyArg) {
+                return origSend.call(this, strippedXhr);
+              }
+            }
             if (PR.adBlock !== false && u.includes('/pathfinder/') && typeof this.addEventListener === 'function') {
               this.addEventListener('readystatechange', () => {
                 try {
                   if (this.readyState === 4 && this.status >= 200 && this.status < 300 && typeof this.responseText === 'string' && this.responseText) {
                     const parsed = JSON.parse(this.responseText);
+                    collectCanvasUrlsFromPayload(parsed);
                     const filtered = filterPathfinderAdPayload(parsed);
                     if (filtered.changed) {
                       const jsonStr = JSON.stringify(filtered.data);
@@ -767,11 +878,36 @@
       if (ms) {
         if (typeof ms.setActionHandler === 'function') {
           const origSetAction = ms.setActionHandler.bind(ms);
+          try { if (IS_DESKTOP_EXT) origSetAction('enterpictureinpicture', null); } catch { }
           ms.setActionHandler = function (action, handler) {
+            if (IS_DESKTOP_EXT && action === 'enterpictureinpicture') {
+              try { return origSetAction('enterpictureinpicture', null); } catch { }
+              return;
+            }
             SP_MEDIA.handlers[action] = typeof handler === 'function' ? handler : null;
             try { return origSetAction(action, handler); } catch { }
           };
         }
+        try {
+          if (IS_DESKTOP_EXT) {
+            if (pageWin.documentPictureInPicture) {
+              try { pageWin.documentPictureInPicture.window?.close?.(); } catch { }
+              if (typeof pageWin.documentPictureInPicture.requestWindow === 'function' && !pageWin.documentPictureInPicture.__mpPipBlocked) {
+                pageWin.documentPictureInPicture.__mpPipBlocked = true;
+                pageWin.documentPictureInPicture.requestWindow = function () {
+                  return Promise.reject(new DOMException('Picture-in-Picture disabled by extension', 'NotAllowedError'));
+                };
+              }
+            }
+            const VidProto = pageWin.HTMLVideoElement && pageWin.HTMLVideoElement.prototype;
+            if (VidProto && typeof VidProto.requestPictureInPicture === 'function' && !VidProto.__mpPipBlocked) {
+              VidProto.__mpPipBlocked = true;
+              VidProto.requestPictureInPicture = function () {
+                return Promise.reject(new DOMException('Picture-in-Picture disabled by extension', 'NotAllowedError'));
+              };
+            }
+          }
+        } catch { }
         if (typeof ms.setPositionState === 'function') {
           const origSetPos = ms.setPositionState.bind(ms);
           ms.setPositionState = function (posState) {
@@ -896,6 +1032,7 @@
               muteSpotifyMediaForAd(false);
               SP_MEDIA.lastConnectState = ps;
               SP_MEDIA.lastConnectTs = Date.now();
+              collectCanvasUrlsFromPayload(ps.track, 0, ps.track.uri || '');
               if (typeof ps.position_as_of_timestamp === 'number' && ps.position_as_of_timestamp >= 0) {
                 SP_MEDIA.lastConnectPosMs = ps.position_as_of_timestamp;
               }
@@ -971,6 +1108,39 @@
           } catch { }
           return elNode;
         };
+      }
+      if (pageWin.URL && typeof pageWin.URL.createObjectURL === 'function' && !pageWin.URL.__mpBlobHooked) {
+        pageWin.URL.__mpBlobHooked = true;
+        const origCreateObj = pageWin.URL.createObjectURL.bind(pageWin.URL);
+        const origRevokeObj = typeof pageWin.URL.revokeObjectURL === 'function' ? pageWin.URL.revokeObjectURL.bind(pageWin.URL) : null;
+        pageWin.URL.createObjectURL = function (obj) {
+          const outUrl = origCreateObj(obj);
+          try {
+            if (obj && typeof Blob !== 'undefined' && obj instanceof Blob && /^video\//i.test(String(obj.type || ''))) {
+              const curUri = getCurrentTrack()?.uri || '';
+              const csUri = SP_MEDIA.lastConnectState?.track?.uri || '';
+              const stableSwitch = !SP_MEDIA.trackSwitchTs || (Date.now() - SP_MEDIA.trackSwitchTs) > 900;
+              if (SP_MEDIA._activeCanvasBlobUrl && SP_MEDIA._activeCanvasBlobUrl !== outUrl && origRevokeObj) {
+                const prev = SP_MEDIA._activeCanvasBlobUrl;
+                setTimeout(() => { try { origRevokeObj(prev); } catch { } }, 4000);
+              }
+              SP_MEDIA._activeCanvasBlobUrl = outUrl;
+              SP_MEDIA.canvasBlobs.set(outUrl, true);
+              if (stableSwitch && curUri && (!csUri || csUri === curUri)) {
+                SP_MEDIA.canvasUrls.set(curUri, outUrl);
+                const tid = curUri.split(':').pop();
+                if (tid) SP_MEDIA.canvasUrls.set(tid, outUrl);
+              }
+            }
+          } catch { }
+          return outUrl;
+        };
+        if (origRevokeObj) {
+          pageWin.URL.revokeObjectURL = function (u) {
+            if (u && SP_MEDIA.canvasBlobs.has(u)) return;
+            return origRevokeObj(u);
+          };
+        }
       }
     } catch { }
   }
@@ -1168,7 +1338,13 @@
         else if (k === 'className') node.className = String(v);
         else if (k === 'value') node.value = String(v);
         else if (k === 'style' && typeof v === 'string') node.setAttribute('style', v);
-        else node.setAttribute(k, String(v));
+        else if (k === 'disabled' || k === 'checked' || k === 'selected' || k === 'hidden') {
+          node[k] = Boolean(v);
+        } else if (typeof v === 'boolean') {
+          if (v) node.setAttribute(k, '');
+        } else {
+          node.setAttribute(k, String(v));
+        }
       }
     }
     if (Array.isArray(children)) {
@@ -1228,8 +1404,8 @@
     lyrRomanize: false,
     vol: 1.0,
     peekWeb: false,
-    brandName: 'lucent',  // fixed Lucent brand
-    brandLogo: 'lucent',  // fixed Lucent icon
+    brandName: 'spotify',  // 'spotify'
+    brandLogo: 'spotify',  // 'spotify'
     cacheLimitMb: 500,    // cache size limit in MB (100..5120 MB)
     shuffleMode: 'off',   // 'off' | 'shuffle' | 'smart'
     eqPreset: 'flat',     // 'flat' | 'bass' | 'vocal' | 'treble' | 'electronic' | 'rock' | 'atmos' | 'custom'
@@ -1253,6 +1429,9 @@
     settingsOpenSec: { acct: false, theme: true, voice: true, audio: false, lyr: false, storage: false },
     extNative: false,
     desktopUi: 'tidewater', // 'tidewater' | 'normal' (desktop extension modes)
+    desktopCanvasVideo: true,
+    animMode: 'all', // 'all' | 'minimum' | 'none'
+    externalPlOpenMode: 'page', // 'page' | 'modal'
     adBlock: true,
     gapless: true,
     normalizeVolume: true,
@@ -1262,7 +1441,13 @@
     repeatMode: 0,
     followedArtists: [],
     excludedPlIds: [],
+    excludedTrackIds: [],
     privatePlIds: [],
+    pinnedPlIds: [],
+    profileHiddenPlIds: [],
+    plFolders: [],
+    plFolderMap: {},
+    collabPlIds: [],
     _savedTs: 0,
   };
   const IS_DESKTOP_EXT = Boolean(pageWin.__MP_DESKTOP_EXT__);
@@ -1298,8 +1483,8 @@
     PR.shakeSkip = false;
     PR.voiceCmd = false;
   }
-  PR.brandName = 'lucent';
-  PR.brandLogo = 'lucent';
+  PR.brandName = 'spotify';
+  PR.brandLogo = 'spotify';
   delete PR.regionMode;
   delete PR.regionUnlock;
   delete PR.customProxy;
@@ -1311,29 +1496,55 @@
   }
 
   const BRAND_INFO = {
-    appName: 'lucent',
-    logoId: 'lucent',
+    appName: 'spotify',
+    logoId: 'spotify',
     lucentLogoUrl: '',
+    spotifyLogoUrl: '',
   };
   try {
     if (pageWin.AndroidMedia && typeof pageWin.AndroidMedia.getAppBrandingJson === 'function') {
       const b = JSON.parse(pageWin.AndroidMedia.getAppBrandingJson() || '{}');
-      if (b.lucentLogoUrl) BRAND_INFO.lucentLogoUrl = b.lucentLogoUrl;
+      if (b.spotifyLogoUrl) BRAND_INFO.spotifyLogoUrl = b.spotifyLogoUrl;
     }
   } catch { }
 
+  function getBrandNameText() {
+    return 'Spotify';
+  }
+  function getBrandLogoKind() {
+    return 'spotify';
+  }
+  function makeBrandLogoNode(size = 24) {
+    if (BRAND_INFO.spotifyLogoUrl) {
+      return el('img', {
+        src: BRAND_INFO.spotifyLogoUrl,
+        alt: 'Spotify',
+        style: `width:${size}px;height:${size}px;border-radius:${Math.max(5, Math.round(size * 0.25))}px;object-fit:cover;display:block;flex:none`,
+      });
+    }
+    return makeInlineBrandLogoSvg('spotify', size);
+  }
+
   function applyAppBranding() {
-    PR.brandName = 'lucent';
-    PR.brandLogo = 'lucent';
-    BRAND_INFO.appName = 'lucent';
-    BRAND_INFO.logoId = 'lucent';
+    PR.brandName = 'spotify';
+    PR.brandLogo = 'spotify';
+    BRAND_INFO.appName = 'spotify';
+    BRAND_INFO.logoId = 'spotify';
     savePR();
     try {
-      if (document && document.title) document.title = 'Lucent';
+      const curTitle = String(document?.title || '').trim();
+      if (document && (!curTitle || /^(lucent|spotify)$/i.test(curTitle))) {
+        document.title = 'Spotify';
+      }
     } catch { }
     try {
       if (pageWin.AndroidMedia && typeof pageWin.AndroidMedia.setAppBranding === 'function') {
-        pageWin.AndroidMedia.setAppBranding('lucent', 'lucent');
+        pageWin.AndroidMedia.setAppBranding('spotify', 'spotify');
+      }
+    } catch { }
+    try {
+      if (IS_DESKTOP_EXT && pageWin.__mpDesktopUi && typeof pageWin.__mpDesktopUi.onPrefsChanged === 'function') {
+        pageWin.__mpDesktopUi.onPrefsChanged();
       }
     } catch { }
     updateUI();
@@ -1509,6 +1720,7 @@
     // Playback engine tracking
     engine: 'local',     // 'local' | 'spotify'
     spActiveTrack: null, // live Spotify track { id, uri, title, artist, cover, dur, pos, paused, shuffle, rep, liked }
+    spLiveNextIds: [],
     localActiveTrack: null,
     restoredPos: 0,
     activeContextUri: null,
@@ -2358,7 +2570,7 @@
   function saveSpotifyCache() {
     try {
       if (AUTH.isAnonymous === true) return;
-      const limit = Math.max(40, Math.min(400, Math.round(getCacheLimitMb() * 0.45)));
+      const limit = Math.max(400, Math.min(2500, Math.round(getCacheLimitMb() * 2)));
       const tracksById = {};
       const addCachedTrack = (id) => {
         if (Object.keys(tracksById).length >= limit) return;
@@ -2373,49 +2585,62 @@
             cover: t.cover || '',
             dur: t.dur || 0,
             artistUri: t.artistUri || '',
+            albumUri: t.albumUri || '',
             source: 'spotify',
           };
         }
       };
-      S.spRecent.slice(0, limit).forEach(addCachedTrack);
-      S.spLikedIds.slice(0, limit).forEach(addCachedTrack);
-      S.spPl.slice(0, 20).forEach((p) => (p.ids || []).slice(0, 40).forEach(addCachedTrack));
+      S.spRecent.slice(0, 60).forEach(addCachedTrack);
+      S.spLikedIds.slice(0, 300).forEach(addCachedTrack);
+      S.spPl.slice(0, 40).forEach((p) => (p.ids || []).slice(0, 150).forEach(addCachedTrack));
 
       const uname = AUTH.username || resolveBootAccountUsername() || '';
+      const likedDur = S.spLikedIds.reduce((acc, id) => acc + (Number(getTrack(id)?.dur) || 0), 0) || Number(S.spLikedTotalDur) || 0;
       const payload = {
         profile: {
           username: AUTH.username || uname || null,
           displayName: AUTH.displayName || null,
           pfpUrl: AUTH.pfpUrl || null,
         },
-        pl: S.spPl.slice(0, 50).map((p) => ({
-          id: p.id,
-          uri: p.uri,
-          name: p.name,
-          description: p.description || '',
-          owner: p.owner,
-          cover: p.cover,
-          customCover: Boolean(p.customCover),
-          count: p.count || 0,
-          isPublic: p.isPublic !== false,
-          editable: p.editable !== false,
-          isSpotify: true,
-          ids: (p.ids || []).slice(0, 80),
-          loaded: Boolean(p.loaded),
-        })),
+        pl: S.spPl.slice(0, 60).map((p) => {
+          const plIds = (p.ids || []).slice(0, 500);
+          const computedDur = plIds.reduce((acc, id) => acc + (Number(getTrack(id)?.dur) || 0), 0);
+          return {
+            id: p.id,
+            uri: p.uri,
+            name: p.name,
+            description: p.description || '',
+            owner: p.owner,
+            ownerId: p.ownerId || '',
+            cover: p.cover,
+            customCover: Boolean(p.customCover),
+            count: p.count || plIds.length || 0,
+            totalDur: computedDur || Number(p.totalDur) || 0,
+            isPublic: p.isPublic !== false,
+            editable: p.editable !== false,
+            isSpotify: true,
+            ids: plIds,
+            loaded: Boolean(p.loaded),
+            _fetchedTs: Number(p._fetchedTs || 0),
+          };
+        }),
         recentIds: S.spRecent.slice(0, 24),
-        likedIds: S.spLikedIds.slice(0, Math.max(limit, 40)),
+        likedIds: S.spLikedIds.slice(0, Math.max(300, limit)),
         likedCount: S.spLikedCount,
+        likedTotalDur: likedDur,
         homeShelves: S.spHomeShelves.slice(0, 8),
         tracks: Object.values(tracksById).slice(0, limit),
         ts: Date.now(),
       };
+      const payloadTs = Date.now();
+      payload.ts = payloadTs;
       const rawPayload = JSON.stringify(payload);
       if (uname) {
         pageWin.localStorage.setItem(spCacheKeyForUser(uname), rawPayload);
         pageWin.localStorage.setItem(SP_LAST_USER_KEY, uname.toLowerCase());
       }
       pageWin.localStorage.setItem(SP_CACHE_KEY, rawPayload);
+      try { document.cookie = `mp_sp_cache_ts=${payloadTs}; path=/; max-age=2592000; SameSite=Lax`; } catch { }
     } catch { }
   }
 
@@ -2448,7 +2673,30 @@
         .catch(() => { });
     }
     toast(nowFol ? `Following ${clean}` : `Unfollowed ${clean}`);
+    renderHomeAndLibIfVisible();
     return nowFol;
+  }
+
+  function getFollowedArtistsEntries() {
+    const out = [];
+    const seen = new Set();
+    const followedKeys = Array.isArray(PR.followedArtists) ? PR.followedArtists : [];
+    for (const key of followedKeys) {
+      const k = String(key || '').trim().toLowerCase();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      const cached = artistInfoCache.get(normalizeArtistKey(k) || k) || artistInfoCache.get(k) || null;
+      const trackMatch = S.tracks.find((t) => trackMatchesArtistName(t, k));
+      out.push({
+        id: cached?.id || (cached?.uri ? String(cached.uri).split(':').pop() : ('art_' + hue(k))),
+        uri: cached?.uri || trackMatch?.artistUri || '',
+        name: cached?.name || (trackMatch?.artist ? String(trackMatch.artist).split(',')[0].trim() : k),
+        image: cached?.image || trackMatch?.cover || STATS.artistCounts?.[k]?.cover || '',
+        monthlyListeners: Number(cached?.monthlyListeners || 0),
+        type: 'artist',
+      });
+    }
+    return out;
   }
 
   function getArtistDirectory() {
@@ -2526,12 +2774,16 @@
           for (const exId of extras) if (!baseIds.includes(exId)) baseIds.push(exId);
           return {
             ...p,
+            ownerId: p.ownerId || '',
             ids: baseIds,
+            totalDur: Number(p.totalDur) || 0,
             cover: p.customCover && p.cover ? p.cover : upgradeSpotifyArtUrl(p.cover || ''),
             customCover: Boolean(p.customCover),
+            _fetchedTs: Number(p._fetchedTs || cache.ts || 0),
           };
         });
       }
+      S.spCacheHydratedTs = Number(cache.ts || 0);
       if (Array.isArray(cache.recentIds) && cache.recentIds.length) {
         S.spRecent = cache.recentIds.slice(0, 24);
       }
@@ -2542,6 +2794,7 @@
         if (!S.spRecent.length) S.spRecent = cache.likedIds.slice(0, 12);
       }
       if (typeof cache.likedCount === 'number') S.spLikedCount = cache.likedCount;
+      if (typeof cache.likedTotalDur === 'number') S.spLikedTotalDur = cache.likedTotalDur;
       if (Array.isArray(cache.homeShelves) && cache.homeShelves.length) {
         S.spHomeShelves = cache.homeShelves;
       }
@@ -2786,12 +3039,23 @@
         } catch { }
       }
       const opRe = /new [\w$]+(?:\.[\w$]+)?\("(\w+)","(?:query|mutation|subscription)","([0-9a-f]{64})"/g;
-      const picked = Array.from(urls).slice(0, 12);
+      const opReObj = /name:"(\w+)",operation:"(?:query|mutation|subscription)",sha256Hash:"([0-9a-f]{64})"/g;
+      const ordered = Array.from(urls).sort((a, b) => {
+        const sa = /canvas|npv|now|track/i.test(a) ? 0 : 1;
+        const sb = /canvas|npv|now|track/i.test(b) ? 0 : 1;
+        return sa - sb;
+      });
+      const picked = ordered.slice(0, 48);
       for (const u of picked) {
         pageFetch(u).then((r) => (r.ok ? r.text() : '')).then((txt) => {
           if (!txt) return;
           let m;
+          opRe.lastIndex = 0;
           while ((m = opRe.exec(txt)) !== null) {
+            if (m[1] && m[2]) GQL_OPS[m[1]] = m[2];
+          }
+          opReObj.lastIndex = 0;
+          while ((m = opReObj.exec(txt)) !== null) {
             if (m[1] && m[2]) GQL_OPS[m[1]] = m[2];
           }
         }).catch(() => { });
@@ -2888,6 +3152,7 @@
       explicit: Boolean(d.explicit || d.contentRating?.label === 'EXPLICIT'),
       previewUrl: d.preview_url || raw.preview_url || '',
       artistUri: d.artists?.items?.[0]?.uri || (d.artists?.[0]?.id ? `spotify:artist:${d.artists[0].id}` : ''),
+      albumUri: d.albumOfTrack?.uri || d.album?.uri || (d.album?.id ? `spotify:album:${d.album.id}` : ''),
       verifiedArtistName: artistsArr[0] || '',
       verified: Boolean(artistsArr.length && title && title !== 'Unknown Track'),
       source: 'spotify',
@@ -2944,14 +3209,17 @@
         name: p.name || prev?.name || 'Playlist',
         description: p.description !== undefined ? p.description : (prev?.description || ''),
         owner: p.owner || prev?.owner || username || 'Spotify',
+        ownerId: p.ownerId || prev?.ownerId || '',
         cover: keepCustomCover ? prev.cover : upgradeSpotifyArtUrl(p.cover || prev?.cover || ''),
         customCover: keepCustomCover,
         count: typeof p.count === 'number' && p.count > 0 ? p.count : (prev?.count || 0),
+        totalDur: Number(p.totalDur || prev?.totalDur || 0),
         isPublic: p.isPublic !== undefined ? p.isPublic : (prev?.isPublic !== false && !PR.privatePlIds?.includes(p.id)),
         editable: prev?.editable !== false,
         isSpotify: true,
         ids: prev?.ids || [],
         loaded: prev?.loaded || false,
+        _fetchedTs: Number(prev?._fetchedTs || 0),
       });
     };
 
@@ -2985,12 +3253,14 @@
         const pid = uri.split(':').pop();
         const cover = pickBestImage(d.images?.items?.[0]?.sources || d.images?.items || []);
         const owner = d.ownerV2?.data?.name || d.ownerV2?.data?.username || username || 'Spotify';
+        const ownerId = d.ownerV2?.data?.username || (d.ownerV2?.data?.uri ? String(d.ownerV2.data.uri).split(':').pop() : '');
         if (d.name || cover) {
           upsertPl({
             id: pid,
             uri,
             name: d.name || '',
             owner,
+            ownerId,
             cover,
           });
         }
@@ -3043,6 +3313,7 @@
               uri: wp.uri || `spotify:playlist:${wp.id}`,
               name: wp.name || '',
               owner: wp.owner?.display_name || wp.owner?.id || username || 'Spotify',
+              ownerId: wp.owner?.id || '',
               cover: pickBestImage(wp.images),
               count: wp.tracks?.total || 0,
             });
@@ -3090,7 +3361,6 @@
         }
       }
       S.spPl = list;
-      renderHomeAndLibIfVisible();
       await enrichPlaylistTitlesAndCovers(list, 10);
       renderHomeAndLibIfVisible();
     }
@@ -3112,6 +3382,8 @@
         S.spLikedIds = ids;
         S.spLikedLoaded = true;
         if (typeof S.spLikedCount !== 'number' || S.spLikedCount < ids.length) S.spLikedCount = ids.length;
+        const likedDur = ids.reduce((acc, id) => acc + (Number(getTrack(id)?.dur) || 0), 0);
+        if (likedDur > 0) S.spLikedTotalDur = likedDur;
         if (!S.spRecent.length) S.spRecent = ids.slice(0, 12);
         renderHomeAndLibIfVisible();
         return true;
@@ -3358,6 +3630,14 @@
     const token = await ensureToken();
     if (!token || AUTH.isAnonymous === true) return;
     if (spotifyLoadedOnce && !force) return;
+    const hydratedAge = S.spCacheHydratedTs ? (Date.now() - S.spCacheHydratedTs) : Infinity;
+    if (!force && hydratedAge < 180000 && S.spPl.length && S.spLikedLoaded && S.spHomeShelves.length && AUTH.username) {
+      spotifyLoadedOnce = true;
+      await ensureClientToken();
+      if (AUTH.clientToken) loadedWithClientToken = true;
+      renderHomeAndLibIfVisible();
+      return;
+    }
 
     spotifyLoadingInFlight = true;
     spotifySyncAttempts++;
@@ -3366,7 +3646,7 @@
     const usedClientToken = Boolean(AUTH.clientToken);
     try {
       await Promise.allSettled([
-        fetchUserProfile().then(() => renderHomeIfVisible()),
+        fetchUserProfile(),
         fetchLibraryPlaylists(AUTH.username),
         fetchLikedTracksData(),
         fetchHomeShelvesData(),
@@ -3379,6 +3659,7 @@
       if (!S.spPl.length && AUTH.username) {
         await fetchLibraryPlaylists(AUTH.username);
       }
+      renderHomeAndLibIfVisible();
 
       if (S.spPl.length || S.spLikedLoaded || S.spHomeShelves.length) {
         spotifyLoadedOnce = true;
@@ -3387,6 +3668,25 @@
         setTimeout(() => {
           repairCorruptedStats().catch(() => { });
         }, 1200);
+        setTimeout(async () => {
+          let anyUpdated = false;
+          for (const pl of S.spPl.slice(0, 12)) {
+            if (!pl || !pl.isSpotify || pl._sessionRefreshed) continue;
+            const age = pl._fetchedTs ? (Date.now() - pl._fetchedTs) : Infinity;
+            if (pl.loaded && pl.ids && pl.ids.length && age < 600000) {
+              pl._sessionRefreshed = true;
+              continue;
+            }
+            try {
+              const beforeLen = pl.ids ? pl.ids.length : 0;
+              await fetchSpotifyPlaylistTracks(pl, { silent: true });
+              pl._sessionRefreshed = true;
+              if ((pl.ids ? pl.ids.length : 0) !== beforeLen) anyUpdated = true;
+            } catch { }
+          }
+          saveSpotifyCache();
+          if (anyUpdated) renderHomeAndLibIfVisible();
+        }, 1800);
       }
     } finally {
       spotifyLoadingInFlight = false;
@@ -3394,8 +3694,8 @@
   }
   onCredsReadyCb = () => {
     if (AUTH.isAnonymous === true) return;
-    if (!spotifyLoadedOnce || !S.spPl.length || !AUTH.pfpUrl || (AUTH.clientToken && !loadedWithClientToken)) {
-      loadSpotifyData(true);
+    if (!spotifyLoadedOnce || !S.spPl.length || (!AUTH.pfpUrl && !S.spLikedLoaded) || (AUTH.clientToken && !loadedWithClientToken && !S.spHomeShelves.length)) {
+      loadSpotifyData(!spotifyLoadedOnce || !S.spPl.length);
     }
   };
 
@@ -3453,7 +3753,7 @@
     return true;
   }
 
-  async function fetchSpotifyPlaylistTracks(pl) {
+  async function fetchSpotifyPlaylistTracks(pl, opts = {}) {
     if (!pl || !pl.isSpotify) return [];
     const token = await ensureToken();
     if (!token) return pl.ids || [];
@@ -3611,10 +3911,18 @@
     if ((pl.ids || []).length || totalCount === 0) {
       pl.loaded = true;
       pl._tracksLoaded = true;
+      pl._sessionRefreshed = true;
+      pl._fetchedTs = Date.now();
     }
+    const sumDur = (pl.ids || []).reduce((acc, id) => acc + (Number(getTrack(id)?.dur) || 0), 0);
+    if (sumDur > 0 || (pl.ids || []).length === 0) pl.totalDur = sumDur;
     saveSpotifyCache();
-    renderHomeAndLibIfVisible();
-    if (S.open === pl.id) renderLibViewOrCurrent();
+    if (!opts.silent) {
+      renderHomeAndLibIfVisible();
+      if (S.open === pl.id) renderLibViewOrCurrent();
+    } else if (S.open === pl.id) {
+      renderLibViewOrCurrent();
+    }
     if (PR.peekWeb && SPN.view === 'playlist' && SPN.openPlId === pl.id && typeof renderNormalShellPlaylist === 'function') {
       renderNormalShellPlaylist();
     }
@@ -4362,7 +4670,7 @@
 
   async function searchSpotifyCatalog(queryText) {
     const q = String(queryText || '').trim();
-    const out = { tracks: [], artists: [], albums: [], playlists: [] };
+    const out = { tracks: [], artists: [], albums: [], playlists: [], users: [] };
     if (!q) return out;
     const token = await ensureToken();
     const canSpotify = Boolean(token && AUTH.isAnonymous !== true);
@@ -4412,14 +4720,33 @@
       const name = p?.name || '';
       if (!name) return null;
       const owner = p?.ownerV2?.data?.name || p?.ownerV2?.data?.username || p?.owner?.display_name || 'Spotify';
+      const ownerUri = p?.ownerV2?.data?.uri || '';
+      const ownerId = p?.ownerV2?.data?.username || p?.owner?.id || (ownerUri ? ownerUri.split(':').pop() : '');
       const imgSources = p?.images?.items?.[0]?.sources || p?.images?.sources || p?.images;
       return {
         id: id || ('pl_' + hue(name)),
         uri: uri || (id ? `spotify:playlist:${id}` : ''),
         name,
         owner,
+        ownerId,
         image: pickBestImage(imgSources),
         count: Number(p?.tracks?.total || 0),
+      };
+    };
+
+    const extractUserNode = (raw) => {
+      const u = raw?.data || raw?.item?.data || raw;
+      const uri = u?.uri || '';
+      const id = u?.username || (uri.includes(':user:') ? uri.split(':').pop() : '') || u?.id || '';
+      const name = u?.displayName || u?.profile?.name || u?.name || id;
+      if (!id && !name) return null;
+      return {
+        id,
+        uri: uri || (id ? `spotify:user:${id}` : ''),
+        name,
+        displayName: name,
+        image: pickBestImage(u?.avatar?.sources || u?.image?.sources || u?.images || []),
+        type: 'user',
       };
     };
 
@@ -4450,6 +4777,7 @@
             out.artists = (sv2.artists?.items || []).map(extractArtistNode).filter(Boolean);
             out.albums = (sv2.albumsV2?.items || []).map(extractAlbumNode).filter(Boolean);
             out.playlists = (sv2.playlists?.items || []).map(extractPlaylistNode).filter(Boolean);
+            out.users = (sv2.users?.items || []).map(extractUserNode).filter(Boolean);
           }
         } catch { }
       }
@@ -4554,8 +4882,15 @@
     return S.tracks.filter((t) => t.album && album.name && t.album.toLowerCase() === album.name.toLowerCase());
   }
 
+  const extPlaylistCache = new Map();
   async function fetchExternalPlaylistTracks(plItem) {
     if (!plItem) return [];
+    const cacheKey = plItem.uri || plItem.id || '';
+    const cached = cacheKey ? extPlaylistCache.get(cacheKey) : null;
+    if (cached && cached.tracks?.length && (Date.now() - cached.ts) < 180000) {
+      plItem._meta = cached.meta;
+      return cached.tracks;
+    }
     const token = await ensureToken();
     if (!token) return [];
     const plUri = plItem.uri || (plItem.id ? `spotify:playlist:${plItem.id}` : '');
@@ -4564,32 +4899,419 @@
         const gql = await pathfinderQuery(
           'fetchPlaylist',
           '21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf',
-          { uri: plUri, offset: 0, limit: 50, enableWatchFeedEntrypoint: false }
+          { uri: plUri, offset: 0, limit: 100, enableWatchFeedEntrypoint: false }
         );
-        const items = gql?.data?.playlistV2?.content?.items || [];
+        const pv2 = gql?.data?.playlistV2;
+        if (pv2) {
+          const ownerUri = pv2.ownerV2?.data?.uri || '';
+          plItem._meta = {
+            title: pv2.name || plItem.title || plItem.name || 'Playlist',
+            description: pv2.description || '',
+            owner: pv2.ownerV2?.data?.name || pv2.ownerV2?.data?.username || plItem.owner || plItem.subtitle || 'Spotify',
+            ownerId: pv2.ownerV2?.data?.username || (ownerUri ? ownerUri.split(':').pop() : ''),
+            cover: pickBestImage(pv2.images?.items?.[0]?.sources || []) || plItem.cover || plItem.image || '',
+            totalCount: Number(pv2.content?.totalCount || 0),
+          };
+        }
+        const items = pv2?.content?.items || [];
         if (items.length) {
           const tracks = items
             .map((x) => normalizeTrackData(x?.itemV2?.data || x?.item?.data || x))
             .filter(Boolean);
-          if (tracks.length) return tracks;
+          if (tracks.length) {
+            if (cacheKey) extPlaylistCache.set(cacheKey, { ts: Date.now(), tracks, meta: plItem._meta || null });
+            return tracks;
+          }
         }
       } catch { }
     }
     if (plItem.id) {
       try {
-        const r = await pageFetch(`https://api.spotify.com/v1/playlists/${encodeURIComponent(plItem.id)}/tracks?limit=50`, {
+        const r = await pageFetch(`https://api.spotify.com/v1/playlists/${encodeURIComponent(plItem.id)}`, {
           headers: spHeaders(false),
         });
         if (r.ok) {
           const d = await r.json();
-          return (d?.items || [])
+          plItem._meta = {
+            title: d.name || plItem.title || plItem.name || 'Playlist',
+            description: d.description || '',
+            owner: d.owner?.display_name || d.owner?.id || plItem.owner || 'Spotify',
+            ownerId: d.owner?.id || '',
+            cover: pickBestImage(d.images) || plItem.cover || plItem.image || '',
+            totalCount: Number(d.tracks?.total || 0),
+          };
+          const tracks = (d?.tracks?.items || [])
             .map((x) => normalizeTrackData(x?.track || x))
             .filter(Boolean);
+          if (tracks.length) {
+            if (cacheKey) extPlaylistCache.set(cacheKey, { ts: Date.now(), tracks, meta: plItem._meta || null });
+            return tracks;
+          }
         }
       } catch { }
     }
     const localMatch = findPlaylist(plItem.id);
     return localMatch ? (localMatch.ids || []).map((id) => getTrack(id)).filter(Boolean) : [];
+  }
+
+  async function togglePlaylistInLibrary(plItem) {
+    if (!plItem) return false;
+    const pid = plItem.id || (plItem.uri ? String(plItem.uri).split(':').pop() : '');
+    const uri = plItem.uri || (pid ? `spotify:playlist:${pid}` : '');
+    if (!pid || !uri) return false;
+    const existing = findPlaylist(pid);
+    if (existing) {
+      await deleteSpotifyPlaylistFromRootlist(uri).catch(() => false);
+      try {
+        await pageFetch(`https://api.spotify.com/v1/playlists/${encodeURIComponent(pid)}/followers`, {
+          method: 'DELETE',
+          headers: spHeaders(false),
+        });
+      } catch { }
+      S.spPl = S.spPl.filter((p) => p.id !== pid);
+      saveSpotifyCache();
+      renderHomeAndLibIfVisible();
+      toast('Removed from Your Library');
+      return false;
+    }
+    let added = false;
+    try {
+      await callSpotifyService('RootlistAPI', 'add', [{ uri }], { before: 'start' });
+      added = true;
+    } catch { }
+    if (!added) {
+      try {
+        const r = await pageFetch(`https://api.spotify.com/v1/playlists/${encodeURIComponent(pid)}/followers`, {
+          method: 'PUT',
+          headers: spHeaders(true),
+          body: JSON.stringify({ public: false }),
+        });
+        if (r.ok || r.status === 200 || r.status === 204) added = true;
+      } catch { }
+    }
+    const tracks = await fetchExternalPlaylistTracks(plItem).catch(() => []);
+    const meta = plItem._meta || {};
+    const newPl = {
+      id: pid,
+      uri,
+      name: meta.title || plItem.title || plItem.name || 'Playlist',
+      description: meta.description || '',
+      owner: meta.owner || plItem.owner || plItem.subtitle || 'Spotify',
+      ownerId: meta.ownerId || plItem.ownerId || '',
+      cover: meta.cover || plItem.cover || plItem.image || '',
+      customCover: false,
+      count: Math.max(meta.totalCount || 0, tracks.length),
+      totalDur: tracks.reduce((acc, t) => acc + (Number(t.dur) || 0), 0),
+      isPublic: true,
+      editable: false,
+      isSpotify: true,
+      ids: tracks.map((t) => t.id),
+      loaded: tracks.length > 0,
+      _fetchedTs: Date.now(),
+    };
+    S.spPl.unshift(newPl);
+    saveSpotifyCache();
+    renderHomeAndLibIfVisible();
+    toast(added ? 'Saved to Your Library' : 'Added to Library');
+    return true;
+  }
+
+  const SPOTIFY_ACCOUNT_OVERVIEW_URL = 'https://www.spotify.com/in-en/account/overview/?utm_source=spotify&utm_medium=menu&utm_campaign=your_account';
+  function openAccountOverviewPage() {
+    if (pageWin.__MP_RUST_HOST__) {
+      pageWin.location.href = SPOTIFY_ACCOUNT_OVERVIEW_URL;
+      return;
+    }
+    try {
+      const w = pageWin.open(SPOTIFY_ACCOUNT_OVERVIEW_URL, '_blank', 'noopener,noreferrer');
+      if (!w) pageWin.location.href = SPOTIFY_ACCOUNT_OVERVIEW_URL;
+    } catch {
+      pageWin.location.href = SPOTIFY_ACCOUNT_OVERVIEW_URL;
+    }
+  }
+
+  const userProfileCache = new Map();
+  async function fetchSpotifyUserProfile(userIdOrUri, opts = {}) {
+    let rawId = String(userIdOrUri || '').trim();
+    if (rawId.includes(':')) rawId = rawId.split(':').pop() || '';
+    const isSelf = !rawId || (AUTH.username && rawId.toLowerCase() === String(AUTH.username).toLowerCase());
+    const uid = isSelf ? (AUTH.username || rawId) : rawId;
+    const cacheKey = (uid || 'self').toLowerCase();
+    const cached = !opts.force ? userProfileCache.get(cacheKey) : null;
+    if (cached && (Date.now() - cached.ts) < 120000 && (cached.data?.followersCount > 0 || cached.data?.followersList?.length)) return cached.data;
+
+    if (isSelf && !AUTH.username) await resolveUsername();
+    const resolvedId = uid || AUTH.username || '';
+    const spBase = (SP_MEDIA.spclientOrigin && SP_MEDIA.spclientOrigin.startsWith('https://'))
+      ? SP_MEDIA.spclientOrigin
+      : 'https://gae2-spclient.spotify.com';
+    const fetchSpProfileJson = async (pathAndQuery) => {
+      const candidates = [
+        `${spBase}${pathAndQuery}`,
+        `https://spclient.wg.spotify.com${pathAndQuery}`,
+      ];
+      for (const url of candidates) {
+        try {
+          const hdrs = spHeaders(false);
+          if (typeof pageWin.__mpExtFetchJson === 'function') {
+            const proxied = await pageWin.__mpExtFetchJson(url, hdrs);
+            if (proxied) return proxied;
+          }
+          const r = await pageFetch(url, { headers: hdrs });
+          if (r && r.ok) return await r.json();
+        } catch { }
+      }
+      return null;
+    };
+    const recentArtists = [];
+    const seenRecentArt = new Set();
+    for (const tid of (S.spRecent || []).slice(0, 24)) {
+      const tr = getTrack(tid);
+      if (!tr || !tr.artist) continue;
+      const aName = String(tr.artist).split(',')[0].trim();
+      const k = aName.toLowerCase();
+      if (!aName || isInvalidArtistName(aName) || seenRecentArt.has(k)) continue;
+      seenRecentArt.add(k);
+      const cachedArt = artistInfoCache.get(normalizeArtistKey(aName) || k);
+      recentArtists.push({
+        name: aName,
+        uri: tr.artistUri || cachedArt?.uri || '',
+        image: cachedArt?.image || tr.cover || '',
+        type: 'artist',
+      });
+      if (recentArtists.length >= 12) break;
+    }
+
+    const result = {
+      id: resolvedId,
+      uri: resolvedId ? `spotify:user:${resolvedId}` : '',
+      displayName: isSelf ? (AUTH.displayName || resolvedId || 'You') : resolvedId,
+      image: isSelf ? (AUTH.pfpUrl || '') : '',
+      followersCount: 0,
+      followingCount: 0,
+      totalPublicPlaylists: 0,
+      playlists: [],
+      topArtists: isSelf ? getSavedTopArtists().slice(0, 12) : [],
+      topTracks: [],
+      recentArtists: isSelf ? recentArtists : [],
+      followersList: [],
+      followingList: [],
+      isSelf,
+    };
+
+    const normalizeProfilePerson = (p) => {
+      if (!p) return null;
+      const pUri = p.uri || '';
+      const pId = p.id || (pUri ? pUri.split(':').pop() : '');
+      const pName = p.name || p.displayName || p.display_name || pId;
+      if (!pName && !pId) return null;
+      const isArtist = pUri.includes(':artist:') || p.type === 'artist';
+      return {
+        id: pId,
+        uri: pUri || (pId ? (isArtist ? `spotify:artist:${pId}` : `spotify:user:${pId}`) : ''),
+        displayName: pName,
+        name: pName,
+        image: upgradeSpotifyArtUrl(p.image_url || pickBestImage(p.images || p.avatar?.sources || [])),
+        followersCount: Number(p.followers_count || 0),
+        type: isArtist ? 'artist' : 'user',
+      };
+    };
+
+    if (resolvedId) {
+      // 1. Spotify desktop spclient user-profile-view API (returns exact follower/following counts, lists, public playlists)
+      const tasks = [
+        fetchSpProfileJson(`/user-profile-view/v3/profile/${encodeURIComponent(resolvedId)}?playlist_limit=24&artist_limit=12&market=from_token`).then((d) => {
+          if (!d) return;
+          if (d.name) result.displayName = d.name;
+          if (d.image_url) result.image = upgradeSpotifyArtUrl(d.image_url);
+          if (typeof d.followers_count === 'number') result.followersCount = d.followers_count;
+          if (typeof d.following_count === 'number') result.followingCount = d.following_count;
+          if (typeof d.total_public_playlists_count === 'number') result.totalPublicPlaylists = d.total_public_playlists_count;
+          if (Array.isArray(d.public_playlists) && d.public_playlists.length) {
+            const seenP = new Set(result.playlists.map((x) => x.id));
+            for (const wp of d.public_playlists) {
+              const pUri = wp.uri || '';
+              const pId = wp.id || (pUri.includes(':playlist:') ? pUri.split(':').pop() : '');
+              if (!pId || seenP.has(pId)) continue;
+              seenP.add(pId);
+              result.playlists.push({
+                id: pId,
+                uri: pUri || `spotify:playlist:${pId}`,
+                title: wp.name || 'Playlist',
+                owner: wp.owner_name || result.displayName,
+                ownerId: resolvedId,
+                cover: upgradeSpotifyArtUrl(wp.image_url || ''),
+                count: Number(wp.followers_count || 0),
+                type: 'playlist',
+              });
+            }
+          }
+          if (Array.isArray(d.recently_played_artists) && d.recently_played_artists.length) {
+            const list = d.recently_played_artists.map((a) => normalizeProfilePerson({ ...a, type: 'artist' })).filter(Boolean);
+            if (list.length) result.recentArtists = list;
+          }
+        }).catch(() => { }),
+
+        fetchSpProfileJson(`/user-profile-view/v3/profile/${encodeURIComponent(resolvedId)}/followers?market=from_token`).then((d) => {
+          if (!d) return;
+          const arr = Array.isArray(d?.profiles) ? d.profiles : (Array.isArray(d) ? d : []);
+          result.followersList = arr.map(normalizeProfilePerson).filter(Boolean);
+          if (!result.followersCount && result.followersList.length) result.followersCount = result.followersList.length;
+        }).catch(() => { }),
+
+        fetchSpProfileJson(`/user-profile-view/v3/profile/${encodeURIComponent(resolvedId)}/following?market=from_token`).then((d) => {
+          if (!d) return;
+          const arr = Array.isArray(d?.profiles) ? d.profiles : (Array.isArray(d) ? d : []);
+          result.followingList = arr.map(normalizeProfilePerson).filter(Boolean);
+          if (!result.followingCount && result.followingList.length) result.followingCount = result.followingList.length;
+        }).catch(() => { }),
+
+        pathfinderQuery(
+          'queryUser',
+          '5b1399f199da0b45e368dac387ed4688e84a1c59111c835d0776e3a59d8a4395',
+          { uri: `spotify:user:${resolvedId}`, playlistLimit: 24, artistLimit: 12 }
+        ).then((ug) => {
+          const u = ug?.data?.user;
+          if (!u) return;
+          if (u.displayName && !result.displayName) result.displayName = u.displayName;
+          const av = pickBestImage(u.avatar?.sources || u.image?.sources);
+          if (av && !result.image) result.image = av;
+          if (typeof u.followersCount === 'number' && !result.followersCount) result.followersCount = u.followersCount;
+          if (typeof u.followingCount === 'number' && !result.followingCount) result.followingCount = u.followingCount;
+          if (!result.playlists.length) {
+            for (const it of (u.publicPlaylists?.items || u.playlists?.items || [])) {
+              const pd = it?.data || it;
+              const pUri = pd?.uri || '';
+              const pId = pd?.id || (pUri.includes(':playlist:') ? pUri.split(':').pop() : '');
+              if (!pId) continue;
+              result.playlists.push({
+                id: pId,
+                uri: pUri || `spotify:playlist:${pId}`,
+                title: pd.name || 'Playlist',
+                owner: result.displayName,
+                ownerId: resolvedId,
+                cover: pickBestImage(pd.images?.items?.[0]?.sources || pd.images?.items || pd.images || []),
+                count: Number(pd.totalCount || pd.content?.totalCount || 0),
+                type: 'playlist',
+              });
+            }
+          }
+          if (!result.followingList.length) {
+            for (const ar of (u.followingArtists?.items || u.artists?.items || [])) {
+              const ad = ar?.data || ar;
+              if (ad?.name) {
+                result.followingList.push({
+                  id: (ad.uri || '').split(':').pop() || '',
+                  uri: ad.uri || '',
+                  displayName: ad.name,
+                  name: ad.name,
+                  image: pickBestImage(ad.visuals?.avatarImage?.sources || ad.images || []),
+                  type: 'artist',
+                });
+              }
+            }
+          }
+        }).catch(() => { }),
+
+        pageFetch(`https://api.spotify.com/v1/users/${encodeURIComponent(resolvedId)}`, { headers: spHeaders(false) })
+          .then(async (r) => {
+            if (!r.ok) return;
+            const ud = await r.json();
+            if (ud.display_name && result.displayName === resolvedId) result.displayName = ud.display_name;
+            const img = pickBestImage(ud.images);
+            if (img && !result.image) result.image = img;
+            if (typeof ud.followers?.total === 'number' && !result.followersCount) result.followersCount = ud.followers.total;
+          }).catch(() => { }),
+      ];
+
+      if (isSelf) {
+        tasks.push(
+          pageFetch('https://api.spotify.com/v1/me/top/artists?time_range=short_term&limit=12', { headers: spHeaders(false) })
+            .then(async (r) => {
+              if (!r.ok) return;
+              const d = await r.json();
+              const list = (d?.items || []).map((a) => ({
+                id: a.id || '',
+                uri: a.uri || (a.id ? `spotify:artist:${a.id}` : ''),
+                name: a.name || '',
+                image: pickBestImage(a.images),
+                type: 'artist',
+              })).filter((a) => a.name);
+              if (list.length) result.topArtists = list;
+            }).catch(() => { }),
+          pageFetch('https://api.spotify.com/v1/me/top/tracks?time_range=short_term&limit=6', { headers: spHeaders(false) })
+            .then(async (r) => {
+              if (!r.ok) return;
+              const d = await r.json();
+              const tracks = (d?.items || []).map((t) => normalizeTrackData(t)).filter(Boolean);
+              if (tracks.length) result.topTracks = tracks;
+            }).catch(() => { })
+        );
+      }
+
+      await Promise.allSettled(tasks);
+
+      if (!result.playlists.length) {
+        try {
+          const pr = await pageFetch(`https://api.spotify.com/v1/users/${encodeURIComponent(resolvedId)}/playlists?limit=50`, { headers: spHeaders(false) });
+          if (pr.ok) {
+            const pd = await pr.json();
+            for (const wp of (pd?.items || [])) {
+              if (!wp?.id) continue;
+              result.playlists.push({
+                id: wp.id,
+                uri: wp.uri || `spotify:playlist:${wp.id}`,
+                title: wp.name || 'Playlist',
+                owner: wp.owner?.display_name || result.displayName,
+                ownerId: wp.owner?.id || resolvedId,
+                cover: pickBestImage(wp.images),
+                count: wp.tracks?.total || 0,
+                type: 'playlist',
+              });
+            }
+          }
+        } catch { }
+      }
+    }
+
+    if (isSelf) {
+      const publicOwned = getAllPlaylists().filter((p) => isPlaylistInProfile(p.id) && p.isPublic !== false);
+      const seen = new Set(result.playlists.map((p) => p.id));
+      for (const p of publicOwned) {
+        if (!seen.has(p.id)) {
+          result.playlists.push({
+            id: p.id,
+            uri: p.uri,
+            title: p.name || 'Playlist',
+            owner: p.owner || result.displayName,
+            ownerId: resolvedId,
+            cover: p.cover || ((p.ids || []).map((id) => getTrack(id)?.cover).find(Boolean) || ''),
+            count: p.count || (p.ids ? p.ids.length : 0),
+            type: 'playlist',
+          });
+        }
+      }
+      if (!result.topTracks.length) {
+        result.topTracks = getSavedTopTracks().slice(0, 6).map((x) => x.track || getTrack(x.id)).filter(Boolean);
+      }
+      const followedArts = getFollowedArtistsEntries();
+      if (!result.followingList.length && followedArts.length) {
+        result.followingList = followedArts.map((a) => ({
+          id: a.id,
+          uri: a.uri,
+          displayName: a.name,
+          name: a.name,
+          image: a.image,
+          type: 'artist',
+        }));
+      }
+      if (!result.followingCount) {
+        result.followingCount = result.followingList.length || followedArts.length;
+      }
+    }
+    if (!result.totalPublicPlaylists) result.totalPublicPlaylists = result.playlists.length;
+    userProfileCache.set(cacheKey, { ts: Date.now(), data: result });
+    return result;
   }
 
   /* ================== SPOTIFY PLAYBACK BRIDGE ================== */
@@ -5186,6 +5908,15 @@
         if (picked && picked.id) AUTH.deviceId = picked.id;
       }
     } catch { }
+    if (!AUTH.deviceId) {
+      try {
+        const cDevs = await callSpotifyService('ConnectDevicesAPI', 'getDevices');
+        if (Array.isArray(cDevs) && cDevs.length) {
+          const cPick = cDevs.find((d) => d && (d.isActive || d.isLocal)) || cDevs[0];
+          if (cPick && cPick.id) AUTH.deviceId = cPick.id;
+        }
+      } catch { }
+    }
     return AUTH.deviceId;
   }
 
@@ -5222,6 +5953,7 @@
         } catch { }
       }
     }
+    refreshQueueViewsIfOpen();
     toast(front ? `Playing “${t.title}” next` : `Added “${t.title}” to Up Next`);
     return true;
   }
@@ -5234,6 +5966,8 @@
     // Validate: must be a recognisable Spotify URI before we do anything
     if (!uri || (
       !uri.includes(':playlist:') &&
+      !uri.includes(':album:') &&
+      !uri.includes(':artist:') &&
       !uri.includes(':collection') &&
       !/^spotify:track:[a-zA-Z0-9]{22}$/.test(uri)
     )) {
@@ -5601,7 +6335,11 @@
         ? `/playlist/${trackId}`
         : isCollection
           ? '/collection/tracks'
-          : `/track/${trackId}`;
+          : uri.includes(':album:')
+            ? `/album/${trackId}`
+            : uri.includes(':artist:')
+              ? `/artist/${trackId}`
+              : `/track/${trackId}`;
 
       const prevMainH1 = (document.querySelector('[data-testid="track-page"] h1, [data-testid="entityTitle"] h1, [data-testid="track-view"] h1')?.textContent || '').trim();
       const prevLocPath = String(pageWin.location?.pathname || '');
@@ -5777,7 +6515,9 @@
           return sendPlayBody(body);
         };
         let status = await sendIfActive(body);
-        if (status === 'fail' && wantExactTrack === false && contextUri && !isPlaylist && !isCollection && !isOneOff) {
+        if (status === 'fail' && body.context_uri && wantExactTrack) {
+          status = await sendIfActive({ uris: [uri] });
+        } else if (status === 'fail' && wantExactTrack === false && contextUri && !isPlaylist && !isCollection && !isOneOff) {
           status = await sendIfActive({ uris: [uri] });
         }
         if (status === 'ok') {
@@ -5806,7 +6546,7 @@
         const hSt = bridges.playerApi?.getState?.();
         return Boolean(hSt?.isBuffering && (!wantExactTrack || curU === uri || !curU));
       };
-      // Stage 1 verification: wait for buffering/Harmony transition before retrying via pApi.play or DOM navigation.
+      // Stage 1 verification: check early at 750ms and fallback quickly to direct track URI + Connect/REST + DOM if Harmony skipTo stalled.
       setTimeout(async () => {
         if (reqId !== activePlayRequestToken) return;
         if (isTargetPlayingNow() || isTargetBuffering(false) || spotifySwitchedToOtherTrack() || SP_MEDIA.adActive) return;
@@ -5818,7 +6558,11 @@
         if (dispatchedRedux) dispatchPrimaryPlay();
         else if (fastHarmonySent && freshB.playerApi && typeof freshB.playerApi.play === 'function') {
           try {
-            playViaPlayerApi(freshB.playerApi).catch(() => { });
+            if (useContextSkipTo && wantExactTrack) {
+              Promise.resolve(freshB.playerApi.play({ uri }, {}, {})).catch(() => sendConnectPlayFast());
+            } else {
+              playViaPlayerApi(freshB.playerApi).catch(() => sendConnectPlayFast());
+            }
           } catch {
             dispatchDesktopHarmonyPlay();
           }
@@ -5831,8 +6575,8 @@
           if (!okRest && reqId === activePlayRequestToken && !isTargetPlayingNow() && !isTargetBuffering(true) && !spotifySwitchedToOtherTrack() && !SP_MEDIA.adActive) {
             startDomFallback();
           }
-        }, 1200);
-      }, 1500);
+        }, 850);
+      }, 750);
       return;
     }
 
@@ -5895,6 +6639,29 @@
         }, S.sleep * 60000);
       }
       toast(S.sleep ? `Sleep timer: ${S.sleep} min` : 'Sleep timer off');
+    }
+  }
+
+  function setSleepTimer(val) {
+    clearTimeout(sleepT);
+    if (val === 'eot') {
+      sleepEndOfTrack = true;
+      S.sleep = 0;
+      toast('Sleep timer: Stop after current song');
+      return;
+    }
+    const mins = Math.max(0, Number(val) || 0);
+    sleepEndOfTrack = false;
+    S.sleep = mins;
+    if (mins > 0) {
+      sleepT = setTimeout(() => {
+        togglePlayPause('pause');
+        S.sleep = 0;
+        toast('Sleep timer ended');
+      }, mins * 60000);
+      toast(`Sleep timer set for ${mins} min`);
+    } else {
+      toast('Sleep timer turned off');
     }
   }
 
@@ -6000,6 +6767,8 @@
   }
 
   function playResolvedTrackById(targetId, playbackOpts = {}) {
+    SP_MEDIA.trackSwitchTs = Date.now();
+    SP_MEDIA._trackCanvasKey = '';
     const target = getTrack(targetId) || (targetId && !targetId.startsWith('loc_') ? {
       id: targetId,
       uri: `spotify:track:${targetId}`,
@@ -6041,13 +6810,34 @@
       }
     } else {
       S.localActiveTrack = null;
-      startSpotifyPlayback({
-        ...target,
-        contextUri: playbackOpts.contextUri || null,
-        preferContextPlay: Boolean(playbackOpts.preferContextPlay),
-        clearContext: playbackOpts.clearContext !== undefined ? playbackOpts.clearContext : !playbackOpts.contextUri,
-        oneOff: Boolean(playbackOpts.oneOff),
-      });
+      if (!canonicalSpotifyTrackUri(target.uri) && target.title && target.title !== 'Track') {
+        searchSpotifyTracks(`${target.title} ${target.artist && target.artist !== 'Spotify' ? target.artist : ''}`)
+          .then((found) => {
+            const match = (found || []).find((f) => f && canonicalSpotifyTrackUri(f.uri));
+            if (match) {
+              target.uri = match.uri;
+              if (match.cover && !target.cover) target.cover = match.cover;
+              startSpotifyPlayback({
+                ...target,
+                uri: match.uri,
+                contextUri: null,
+                clearContext: true,
+                oneOff: true,
+              });
+            } else {
+              toast(`Could not resolve Spotify stream for “${target.title}”`);
+            }
+          })
+          .catch(() => { toast(`Could not play “${target.title}”`); });
+      } else {
+        startSpotifyPlayback({
+          ...target,
+          contextUri: playbackOpts.contextUri || null,
+          preferContextPlay: Boolean(playbackOpts.preferContextPlay),
+          clearContext: playbackOpts.clearContext !== undefined ? playbackOpts.clearContext : !playbackOpts.contextUri,
+          oneOff: Boolean(playbackOpts.oneOff),
+        });
+      }
     }
     savePlaybackResumeState(true);
     updateUI();
@@ -6062,6 +6852,9 @@
     }
     if (SPN.queueOpen && typeof renderNormalQueue === 'function') {
       renderNormalQueue();
+    }
+    if (IS_DESKTOP_EXT && pageWin.__mpDesktopUi && typeof pageWin.__mpDesktopUi.onQueueChanged === 'function') {
+      try { pageWin.__mpDesktopUi.onQueueChanged(); } catch { }
     }
   }
 
@@ -6131,43 +6924,60 @@
     }
     const bridges = getMwebBridges();
     const pc = getMwebPlaybackCurrent();
-    if (dir > 0) {
-      if (bridges.playerApi && typeof bridges.playerApi.skipToNext === 'function') {
-        try { Promise.resolve(bridges.playerApi.skipToNext()).catch(() => { }); triggered = true; } catch { }
+    const runSkipFallbacks = (isNext) => {
+      if (isNext) {
+        if (bridges.mwebStore && typeof bridges.mwebStore.dispatch === 'function' && !pc?.disallows?.skipping_next) {
+          try { bridges.mwebStore.dispatch({ type: 'NEXT_TRACK' }); return true; } catch { }
+        }
+        if (SP_MEDIA.handlers.nexttrack) {
+          try { SP_MEDIA.handlers.nexttrack({ action: 'nexttrack' }); return true; } catch { }
+        }
+        if (spClickSelector(DWP_SKIP_FWD)) return true;
+        if (!spRestPremiumBlocked && AUTH.accessToken && AUTH.deviceId) {
+          pageFetch(`https://api.spotify.com/v1/me/player/next?device_id=${encodeURIComponent(AUTH.deviceId)}`, {
+            method: 'POST',
+            headers: spHeaders(false),
+          }).then((r) => { if (r.status === 403) spRestPremiumBlocked = true; }).catch(() => { });
+          return true;
+        }
+        return false;
       }
-      if (!triggered && bridges.mwebStore && !bridges.playerApi?._harmony && typeof bridges.mwebStore.dispatch === 'function' && !pc?.disallows?.skipping_next) {
-        try { bridges.mwebStore.dispatch({ type: 'NEXT_TRACK' }); triggered = true; } catch { }
+      if (bridges.mwebStore && typeof bridges.mwebStore.dispatch === 'function' && !pc?.disallows?.skipping_prev) {
+        try { bridges.mwebStore.dispatch({ type: 'PREV_TRACK' }); return true; } catch { }
       }
-      if (!triggered && SP_MEDIA.handlers.nexttrack) {
-        try { SP_MEDIA.handlers.nexttrack({ action: 'nexttrack' }); triggered = true; } catch { }
+      if (SP_MEDIA.handlers.previoustrack) {
+        try { SP_MEDIA.handlers.previoustrack({ action: 'previoustrack' }); return true; } catch { }
       }
-      if (!triggered) triggered = spClickSelector(DWP_SKIP_FWD);
-      if (!triggered && !spRestPremiumBlocked && AUTH.accessToken && AUTH.deviceId) {
-        pageFetch(`https://api.spotify.com/v1/me/player/next?device_id=${encodeURIComponent(AUTH.deviceId)}`, {
+      if (spClickSelector(DWP_SKIP_BACK)) return true;
+      if (!spRestPremiumBlocked && AUTH.accessToken && AUTH.deviceId) {
+        pageFetch(`https://api.spotify.com/v1/me/player/previous?device_id=${encodeURIComponent(AUTH.deviceId)}`, {
           method: 'POST',
           headers: spHeaders(false),
         }).then((r) => { if (r.status === 403) spRestPremiumBlocked = true; }).catch(() => { });
+        return true;
       }
+      return false;
+    };
+
+    if (dir > 0) {
+      if (bridges.playerApi && typeof bridges.playerApi.skipToNext === 'function' && !pc?.disallows?.skipping_next) {
+        try {
+          Promise.resolve(bridges.playerApi.skipToNext()).catch(() => { runSkipFallbacks(true); });
+          triggered = true;
+        } catch { }
+      }
+      if (!triggered) triggered = runSkipFallbacks(true);
       setTimeout(pollSpotifyRuntime, 220);
       setTimeout(pollSpotifyRuntime, 580);
       return triggered;
     }
-    if (bridges.playerApi && typeof bridges.playerApi.skipToPrevious === 'function') {
-      try { Promise.resolve(bridges.playerApi.skipToPrevious()).catch(() => { }); triggered = true; } catch { }
+    if (bridges.playerApi && typeof bridges.playerApi.skipToPrevious === 'function' && !pc?.disallows?.skipping_prev) {
+      try {
+        Promise.resolve(bridges.playerApi.skipToPrevious()).catch(() => { runSkipFallbacks(false); });
+        triggered = true;
+      } catch { }
     }
-    if (!triggered && bridges.mwebStore && !bridges.playerApi?._harmony && typeof bridges.mwebStore.dispatch === 'function' && !pc?.disallows?.skipping_prev) {
-      try { bridges.mwebStore.dispatch({ type: 'PREV_TRACK' }); triggered = true; } catch { }
-    }
-    if (!triggered && SP_MEDIA.handlers.previoustrack) {
-      try { SP_MEDIA.handlers.previoustrack({ action: 'previoustrack' }); triggered = true; } catch { }
-    }
-    if (!triggered) triggered = spClickSelector(DWP_SKIP_BACK);
-    if (!triggered && !spRestPremiumBlocked && AUTH.accessToken && AUTH.deviceId) {
-      pageFetch(`https://api.spotify.com/v1/me/player/previous?device_id=${encodeURIComponent(AUTH.deviceId)}`, {
-        method: 'POST',
-        headers: spHeaders(false),
-      }).then((r) => { if (r.status === 403) spRestPremiumBlocked = true; }).catch(() => { });
-    }
+    if (!triggered) triggered = runSkipFallbacks(false);
     setTimeout(pollSpotifyRuntime, 220);
     setTimeout(pollSpotifyRuntime, 580);
     return triggered;
@@ -6189,9 +6999,10 @@
     }
 
     if (dir > 0) {
-      if (S.upNext.length > 0) {
+      while (S.upNext.length > 0) {
         if (curTrack?.id) pushPlayedHistory(curTrack.id);
         const nextId = S.upNext.shift();
+        if (!nextId || (!getTrack(nextId) && String(nextId).startsWith('loc_'))) continue;
         const played = playResolvedTrackById(nextId, {
           contextUri: S.activeContextUri || null,
           clearContext: !S.activeContextUri,
@@ -6206,32 +7017,53 @@
       const n = S.queue.length;
       if (n > 1) {
         if (curTrack?.id) pushPlayedHistory(curTrack.id);
-        let targetIdx = S.qi + 1;
-        if (targetIdx >= n) {
-          if (S.rep === 1 || !auto) {
-            targetIdx = 0;
-          } else {
-            if (S.engine === 'local') {
-              A.pause();
-              A.currentTime = 0;
+        let hops = 0;
+        let targetIdx = S.qi;
+        while (hops < n) {
+          hops++;
+          targetIdx++;
+          if (targetIdx >= n) {
+            if (S.rep === 1 || !auto) {
+              targetIdx = 0;
+            } else {
+              if (S.engine === 'local') {
+                A.pause();
+                A.currentTime = 0;
+              }
+              return;
             }
+          }
+          const candId = S.queue[targetIdx];
+          if (!candId || (!getTrack(candId) && String(candId).startsWith('loc_'))) continue;
+          S.qi = targetIdx;
+          if (playResolvedTrackById(candId, { contextUri: S.activeContextUri || null, clearContext: !S.activeContextUri })) {
+            refreshQueueViewsIfOpen();
             return;
           }
         }
-        S.qi = targetIdx;
-        if (playResolvedTrackById(S.queue[S.qi], { contextUri: S.activeContextUri || null, clearContext: !S.activeContextUri })) {
-          refreshQueueViewsIfOpen();
-          return;
-        }
-      }
-
-      if (n === 1) {
-        if (S.engine === 'spotify' && !auto && triggerNativeSpotifyStep(1)) return;
-        if (S.rep === 1 || !auto) doSeek(0);
-        else if (S.engine === 'local') { A.pause(); A.currentTime = 0; }
         return;
       }
-      if (!hasAppQueue && S.engine === 'spotify' && triggerNativeSpotifyStep(1)) return;
+
+      if (n <= 1) {
+        const liveNextList = Array.isArray(S.spLiveNextIds) ? S.spLiveNextIds.filter((x) => x && x !== curTrack?.id) : [];
+        if (S.engine === 'spotify' && !auto && triggerNativeSpotifyStep(1)) return;
+        if (liveNextList.length) {
+          if (curTrack?.id) pushPlayedHistory(curTrack.id);
+          const nextId = liveNextList[0];
+          S.queue = curTrack?.id ? [curTrack.id, ...liveNextList] : [...liveNextList];
+          S.qi = curTrack?.id ? 1 : 0;
+          if ((S.shuffleMode || 'off') === 'off') S.origQueue = [...S.queue];
+          if (playResolvedTrackById(nextId, { contextUri: S.activeContextUri || null, clearContext: !S.activeContextUri })) {
+            refreshQueueViewsIfOpen();
+            return;
+          }
+        }
+        if (n === 1) {
+          if (S.rep === 1 || !auto) doSeek(0);
+          else if (S.engine === 'local') { A.pause(); A.currentTime = 0; }
+        }
+        return;
+      }
       return;
     }
 
@@ -7299,10 +8131,37 @@
       toast(PR.lyrRomanize ? 'Phonetic Romanization on' : 'Original script restored');
     });
 
+    const barItems = [srcBtn, romBtn, decBtn, offBtn, incBtn, sizeBtn, scrollBtn, copyBtn];
+    if (IS_DESKTOP_EXT && typeof getCanvasVideoInfoForCurrent === 'function') {
+      const cvInfo = getCanvasVideoInfoForCurrent();
+      const hasVid = Boolean(cvInfo && cvInfo.hasVideo);
+      const vidOn = Boolean(hasVid && PR.desktopCanvasVideo !== false);
+      const mvBtn = el('button', {
+        type: 'button',
+        className: `${chipCls}${vidOn ? ' on' : ''}`,
+        disabled: !hasVid,
+        style: hasVid ? '' : 'opacity:0.4;cursor:not-allowed',
+        title: hasVid ? 'Toggle Music Video / Canvas' : 'No Music Video or Canvas available for this song',
+        text: hasVid ? (vidOn ? 'Music Video: On' : 'Music Video: Off') : 'Music Video: Unavailable',
+      });
+      mvBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!hasVid) return;
+        PR.desktopCanvasVideo = !(PR.desktopCanvasVideo !== false);
+        savePR();
+        const nextOn = PR.desktopCanvasVideo !== false;
+        mvBtn.classList.toggle('on', nextOn);
+        mvBtn.textContent = nextOn ? 'Music Video: On' : 'Music Video: Off';
+        if (pageWin.__mpDesktopUi?.onUpdateUI) pageWin.__mpDesktopUi.onUpdateUI();
+        toast(nextOn ? 'Music Video / Canvas On' : 'Music Video / Canvas Off');
+      });
+      barItems.push(mvBtn);
+    }
+
     return el('div', {
       className: 'mp-lyr-bar',
       'data-norm': isNorm ? '1' : '0',
-    }, [srcBtn, romBtn, decBtn, offBtn, incBtn, sizeBtn, scrollBtn, copyBtn]);
+    }, barItems);
   }
 
   function renderLyricsTarget(container, opts = {}) {
@@ -7912,9 +8771,12 @@
 
       const playingNow = isActiveAudio();
       if (!seeking && playingNow) {
-        updateSeekDisplay();
-        checkAbLoopTick(getCurrentPosition());
-        if (LY.length && isLyrOpen()) {
+        if (!IS_DESKTOP_EXT || PR.desktopUi === 'normal') {
+          updateSeekDisplay();
+          checkAbLoopTick(getCurrentPosition());
+        }
+        if (LY.length && (isLyrOpen() || (IS_DESKTOP_EXT && (!MP_PERF._lastDeskLyrTs || nowTs - MP_PERF._lastDeskLyrTs >= 90)))) {
+          MP_PERF._lastDeskLyrTs = nowTs;
           syncLyricsHighlight();
         }
       }
@@ -7940,12 +8802,26 @@
       html:not([data-mp-adblock="0"]) [aria-label*="Explore Premium" i],
       html:not([data-mp-adblock="0"]) [title*="Explore Premium" i],
       html:not([data-mp-adblock="0"]) [data-testid="download-button"],
+      html:not([data-mp-adblock="0"]) a[href="/download"],
+      html:not([data-mp-adblock="0"]) a[href*="/download"],
+      html:not([data-mp-adblock="0"]) [data-testid*="download-app" i],
+      html:not([data-mp-adblock="0"]) [data-testid*="install-app" i],
+      html:not([data-mp-adblock="0"]) [aria-label*="Install App" i],
+      html:not([data-mp-adblock="0"]) [title*="Install App" i],
+      html[data-mp-ext-desktop="1"] a[href="/download"],
+      html[data-mp-ext-desktop="1"] a[href*="/download"],
+      html[data-mp-ext-desktop="1"] [data-testid="download-button"],
+      html[data-mp-ext-desktop="1"] [data-testid*="download-app" i],
+      html[data-mp-ext-desktop="1"] [data-testid*="install-app" i],
+      html[data-mp-ext-desktop="1"] [aria-label*="Install App" i],
+      html[data-mp-ext-desktop="1"] [title*="Install App" i],
       html:not([data-mp-adblock="0"]) [data-testid="upsell-container"],
       html:not([data-mp-adblock="0"]) [data-testid*="premium-upsell"],
       html:not([data-mp-adblock="0"]) [data-testid="upsell-dialog"],
       html:not([data-mp-adblock="0"]) [data-testid="upsell-download-app-button"],
       html:not([data-mp-adblock="0"]) [data-testid="mobile-web-upsell"],
-      html:not([data-mp-adblock="0"]) [data-sp-norm-hidden="1"] {
+      html:not([data-mp-adblock="0"]) [data-sp-norm-hidden="1"],
+      html[data-mp-ext-desktop="1"] [data-testid="control-button-pip"] {
         display: none !important;
       }
 
@@ -7967,20 +8843,202 @@
       #mp-root[data-ext-host="1"] .ch-modal {
         position: fixed;
         align-items: center;
+        background: rgba(5, 6, 10, .54);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+      }
+      #mp-root[data-ext-host="1"] .ch-modal.ch-modal-dock-br {
+        align-items: flex-end;
+        justify-content: flex-end;
+        padding: 16px 20px 92px;
+        background: rgba(0, 0, 0, .24);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+      #mp-root[data-ext-host="1"] .ch-modal.ch-modal-dock-br .ch-modal-card {
+        max-width: 410px;
+        max-height: min(76vh, 620px);
+        border-radius: 26px;
+        transform-origin: bottom right;
+      }
+      #mp-root[data-ext-host="1"] .ch-modal.ch-modal-full {
+        padding: 0;
+        background: rgba(8, 8, 12, .72);
+        align-items: stretch;
+      }
+      #mp-root[data-ext-host="1"] .ch-modal.ch-modal-full .ch-modal-card {
+        width: 100%;
+        max-width: none;
+        height: 100%;
+        max-height: 100%;
+        border-radius: 0;
+        border: 0;
+        padding: 24px clamp(18px, 10vw, 180px) 48px;
+      }
+      #mp-root[data-ext-host="1"] .ch-modal.ch-modal-full .ch-mh h2 {
+        font-size: 26px;
       }
       #mp-root[data-ext-host="1"] .ch-modal.open {
         pointer-events: auto;
       }
+      #mp-root[data-ext-host="1"] .ch-modal:has(input, textarea) {
+        padding: 16px !important;
+        align-items: center !important;
+      }
+      #mp-root[data-ext-host="1"] .ch-modal:has(input, textarea) .ch-modal-card {
+        max-height: 86vh !important;
+        margin: 0 !important;
+        transform: none !important;
+      }
       #mp-root[data-ext-host="1"] .ch-modal-card {
-        max-width: 560px;
+        max-width: 540px;
         max-height: 86vh;
+        border-radius: 26px;
+        padding: 20px;
+        background: rgba(18, 19, 24, 0.76);
+        backdrop-filter: blur(52px) saturate(215%);
+        -webkit-backdrop-filter: blur(52px) saturate(215%);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        box-shadow: 0 32px 84px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+      }
+      #mp-root[data-ext-host="1"] .ch-mh {
+        margin-bottom: 16px;
+      }
+      #mp-root[data-ext-host="1"] .ch-mh h2 {
+        font-size: 18px;
+        font-weight: 800;
+        letter-spacing: -.015em;
+      }
+      #mp-root[data-ext-host="1"] .ch-mh .ib {
+        width: 32px;
+        height: 32px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        display: grid;
+        place-items: center;
+        transition: background .14s ease, transform .14s ease;
+      }
+      #mp-root[data-ext-host="1"] .ch-mh .ib:hover {
+        background: rgba(255, 255, 255, 0.16);
+        transform: scale(1.06);
+      }
+      #mp-root[data-ext-host="1"] .ch-banner {
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.065);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        padding: 13px 15px;
+      }
+      #mp-root[data-ext-host="1"] .ch-grp {
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.055);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        margin-bottom: 11px;
+      }
+      #mp-root[data-ext-host="1"] .ch-li {
+        padding: 12px 14px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        transition: background .14s ease;
+      }
+      #mp-root[data-ext-host="1"] .ch-li:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.075);
+      }
+      #mp-root[data-ext-host="1"] .ch-row-ic {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.09);
+        display: grid;
+        place-items: center;
+        flex: none;
+        color: rgba(255, 255, 255, 0.88);
+      }
+      #mp-root[data-ext-host="1"] .ch-row-ic svg { width: 17px; height: 17px; }
+      #mp-root[data-ext-host="1"] .ch-pill-badge {
+        font-size: 11.5px;
+        font-weight: 700;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.09);
+        color: rgba(255, 255, 255, 0.82);
+        flex: none;
+      }
+      #mp-root[data-ext-host="1"] .ch-pill-badge.live {
+        background: rgba(30, 215, 96, 0.16);
+        color: #1ed760;
+      }
+      #mp-root[data-ext-host="1"] .ch-pill-badge.ac {
+        background: rgba(255, 255, 255, 0.1);
+        color: #fff;
+      }
+      #mp-root[data-ext-host="1"] .ch-switch {
+        width: 42px;
+        height: 24px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.18);
+        position: relative;
+        flex: none;
+        transition: background .18s ease;
+      }
+      #mp-root[data-ext-host="1"] .ch-switch::after {
+        content: "";
+        position: absolute;
+        top: 3px;
+        left: 3px;
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, .35);
+        transition: transform .18s cubic-bezier(.22, 1, .36, 1);
+      }
+      #mp-root[data-ext-host="1"] .ch-switch.on {
+        background: var(--ac, #e03e5c);
+      }
+      #mp-root[data-ext-host="1"] .ch-switch.on::after {
+        transform: translateX(18px);
+      }
+      #mp-root[data-ext-host="1"] .ch-cc-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 10px 14px 13px;
+      }
+      #mp-root[data-ext-host="1"] .ch-cc-pill {
+        padding: 6px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 700;
+        background: rgba(255, 255, 255, 0.08);
+        color: rgba(255, 255, 255, 0.78);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        transition: background .14s ease, color .14s ease, border-color .14s ease;
+      }
+      #mp-root[data-ext-host="1"] .ch-cc-pill:hover {
+        background: rgba(255, 255, 255, 0.14);
+        color: #fff;
+      }
+      #mp-root[data-ext-host="1"] .ch-cc-pill.on {
+        background: var(--ac, #e03e5c);
+        border-color: transparent;
+        color: #fff;
+      }
+      #mp-root[data-ext-host="1"][data-theme="light"] .ch-modal-card {
+        background: rgba(248, 249, 253, 0.86);
+        border: 1px solid rgba(0, 0, 0, 0.1);
+        box-shadow: 0 24px 52px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+      }
+      #mp-root[data-anim="minimum"] * {
+        transition-duration: .12s !important;
+        transition-timing-function: ease-out !important;
+        animation-duration: .12s !important;
       }
       #mp-root[data-ext-host="1"] .toast {
         position: fixed;
         bottom: 98px;
       }
-      html:not([data-mp-ext-native="1"]) #main,
-      html:not([data-mp-ext-native="1"]) [data-testid="root"] {
+      html:not([data-mp-ext-native="1"]):not([data-mp-ext-desktop="1"]) #main,
+      html:not([data-mp-ext-native="1"]):not([data-mp-ext-desktop="1"]) [data-testid="root"] {
         position: fixed !important;
         inset: 0 !important;
         width: 100% !important;
@@ -7991,6 +9049,17 @@
         pointer-events: none !important;
         z-index: 0 !important;
         contain: layout style size !important;
+      }
+      html[data-mp-ext-desktop="1"]:not([data-mp-ext-native="1"]):has(#tw-shell:not([data-hidden="1"])) #main,
+      html[data-mp-ext-desktop="1"]:not([data-mp-ext-native="1"]):has(#tw-shell:not([data-hidden="1"])) [data-testid="root"] {
+        position: fixed !important;
+        inset: 0 !important;
+        width: 100% !important;
+        height: 100% !important;
+        overflow: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+        z-index: 0 !important;
       }
       #spn-shell {
         display: none;
@@ -8096,7 +9165,7 @@
       #mp-root[data-theme="light"] .st-swatch.on { border-color: #111; }
       #mp-root[data-theme="light"] .ch-seg { background: rgba(0, 0, 0, .07); }
       #mp-root[data-theme="light"] .ch-btn.sec { background: rgba(0, 0, 0, .08); color: #111; }
-      #mp-root[data-theme="light"] .ch-modal-card { background: #fbfbfd; border-color: rgba(0, 0, 0, .1); box-shadow: 0 24px 56px rgba(0, 0, 0, .2); }
+      #mp-root[data-theme="light"] .ch-modal-card { background: #f3f4f7; color: #16161a; border-color: rgba(0, 0, 0, .1); box-shadow: 0 24px 56px rgba(0, 0, 0, .18); }
       #mp-root[data-theme="light"] .eq-spatial-card,
       #mp-root[data-theme="light"] .eq-preset-chip,
       #mp-root[data-theme="light"] .eq-bands-card,
@@ -8968,7 +10037,21 @@
         margin: 0 -20px 14px;
         padding: 18px 20px 20px;
         background: linear-gradient(180deg, color-mix(in srgb, var(--pl-c1, #3b82f6) 46%, #16161a), var(--bg, #000) 100%);
+        color: #fff;
         text-align: center;
+      }
+      #tw-shell .ch-art-hero {
+        margin: 0 0 18px;
+        border-radius: 18px;
+        background: linear-gradient(180deg, color-mix(in srgb, var(--pl-c1, #3b82f6) 54%, #18181f), #141418 100%) !important;
+        color: #fff !important;
+      }
+      #tw-shell .ch-art-hero h1,
+      #tw-shell .ch-art-hero .spn-pill-btn {
+        color: #fff !important;
+      }
+      #tw-shell .ch-art-hero .spn-pill-btn {
+        background: rgba(255,255,255,.16) !important;
       }
       .ch-art-pic {
         width: 168px;
@@ -9771,7 +10854,27 @@
     injectAdBlockStyle();
   }
 
+  function ensureCookieBannerHiddenStyle() {
+    try {
+      try {
+        if (!String(document.cookie || '').includes('OptanonAlertBoxClosed')) {
+          document.cookie = 'OptanonAlertBoxClosed=2026-12-01T00:00:00.000Z; Domain=.spotify.com; Path=/; Secure; SameSite=Lax; Max-Age=31536000';
+        }
+      } catch { }
+      const parent = document.head || document.documentElement;
+      if (parent && !document.getElementById('mp-cookie-hide-style')) {
+        const cs = document.createElement('style');
+        cs.id = 'mp-cookie-hide-style';
+        cs.textContent = '#onetrust-consent-sdk, #onetrust-banner-sdk, .onetrust-pc-dark-filter, [id^="onetrust-"] { display: none !important; visibility: hidden !important; pointer-events: none !important; opacity: 0 !important; }';
+        parent.appendChild(cs);
+      }
+      document.getElementById('onetrust-accept-btn-handler')?.click?.();
+      document.getElementById('onetrust-consent-sdk')?.remove?.();
+    } catch { }
+  }
+
   function injectAdBlockStyle() {
+    ensureCookieBannerHiddenStyle();
     if (PR.adBlock === false) {
       try { document.getElementById('mp-adblock-style')?.remove(); } catch { }
       return;
@@ -9782,6 +10885,9 @@
     const adStyle = document.createElement('style');
     adStyle.id = 'mp-adblock-style';
     adStyle.textContent = `
+      #onetrust-consent-sdk,
+      #onetrust-banner-sdk,
+      .onetrust-pc-dark-filter,
       .HomeNativeAdsSection-root,
       .HomePromotionSection-root,
       .HomeSpotlightSection-root,
@@ -9840,19 +10946,26 @@
   }
 
   function applyPreferences() {
+    const resolvedAnim = PR.animMode === 'none' || PR.animMode === 'minimum' || PR.animMode === 'all'
+      ? PR.animMode
+      : (PR.rm ? 'none' : 'all');
+    PR.animMode = resolvedAnim;
+    PR.rm = resolvedAnim === 'none';
     const root = document.getElementById('mp-root');
     const resolvedTheme = PR.th === 'auto' ? (mqDark.matches ? 'dark' : 'light') : PR.th;
     const accent = PR.ac || '#fa2d48';
     const bgMode = PR.playerBg === 'blur' ? 'blur' : 'default';
     document.documentElement.style.setProperty('--ac', accent);
     document.documentElement.dataset.playerBg = bgMode;
+    document.documentElement.dataset.animMode = resolvedAnim;
     if (root) {
       setDataAttr(root, 'theme', resolvedTheme);
       root.dataset.th = resolvedTheme;
       setDataAttr(root, 'amoled', PR.amoled ? '1' : '0');
       setDataAttr(root, 'playerBg', bgMode);
       root.style.setProperty('--ac', accent);
-      root.classList.toggle('rm', Boolean(PR.rm));
+      root.classList.toggle('rm', resolvedAnim === 'none');
+      setDataAttr(root, 'anim', resolvedAnim);
       setDataAttr(root, 'peek', PR.peekWeb ? '1' : '0');
     }
     const spnShell = document.getElementById('spn-shell');
@@ -10171,10 +11284,12 @@
   }
 
   function ensureWebAudioPipeline(mediaEl) {
-    // Only process Lucent's local/regional <audio> element in Web Audio.
-    // Never capture Spotify's Harmony/EME/MSE elements — doing so stalls or glitches hardware audio decoders.
-    if (!mediaEl || !mediaEl.dataset || mediaEl.dataset.mpLocal !== '1') return false;
-    if (mediaEl.dataset.mpAdMuted === '1') return false;
+    // Wire Lucent's local audio element AND (on Desktop Extension) non-EME Spotify streams.
+    // Never capture EME/Widevine-encrypted elements (mediaEl.mediaKeys) because hardware decoders output silence through WebAudio.
+    if (!mediaEl) return false;
+    const isLocalEl = Boolean(mediaEl.dataset && mediaEl.dataset.mpLocal === '1');
+    if (!isLocalEl && (!IS_DESKTOP_EXT || mediaEl.mediaKeys)) return false;
+    if (mediaEl.dataset && mediaEl.dataset.mpAdMuted === '1') return false;
     try {
       const AC = pageWin.AudioContext || pageWin.webkitAudioContext || window.AudioContext || window.webkitAudioContext;
       if (!AC) return false;
@@ -10264,7 +11379,7 @@
         spatialCompressor.connect(masterGainNode);
         masterGainNode.connect(audioCtx.destination);
       }
-      if (audioCtx && !wiredMediaMap.has(mediaEl) && typeof audioCtx.createMediaElementSource === 'function') {
+      if (audioCtx && !wiredMediaMap.has(mediaEl) && !mediaEl.mediaKeys && typeof audioCtx.createMediaElementSource === 'function') {
         const spAp = SP_MEDIA.streamerPlayer?._audioProcessor;
         if (spAp && spAp._mediaElementSource?.mediaElement === mediaEl && spAp._audioContext) {
           wiredMediaMap.set(mediaEl, null);
@@ -10288,9 +11403,12 @@
     const atmosExtra = spatialMode === 'atmos' ? [3.5, -1.8, 1.0, 2.5, 4.0] : [0, 0, 0, 0, 0];
     const fxRequested = hasNonFlatAudioDsp() || Number(PR.crossfadeSec || 0) > 0;
     try {
+      const desktopStreamEl = IS_DESKTOP_EXT && SP_MEDIA.audioEl && !SP_MEDIA.audioEl.mediaKeys ? SP_MEDIA.audioEl : null;
       if (fxRequested || audioCtx) {
-        if (typeof A !== 'undefined' && A && typeof A.addEventListener === 'function') {
+        if (S.engine === 'local' && typeof A !== 'undefined' && A && typeof A.addEventListener === 'function') {
           ensureWebAudioPipeline(A);
+        } else if (desktopStreamEl) {
+          ensureWebAudioPipeline(desktopStreamEl);
         }
       }
       if (audioCtx && eqFilters.length) {
@@ -10351,7 +11469,8 @@
           }
         }
 
-        if (spatialMode === '8d' && !PR.monoAudio && S.engine === 'local') {
+        const web8dAllowed = S.engine === 'local' || (IS_DESKTOP_EXT && Boolean(SP_MEDIA.audioEl && !SP_MEDIA.audioEl.mediaKeys && wiredMediaMap.get(SP_MEDIA.audioEl)));
+        if (spatialMode === '8d' && !PR.monoAudio && web8dAllowed) {
           startSpatial8dOrbit();
         } else {
           stopSpatial8dOrbit();
@@ -10840,13 +11959,21 @@
   }
 
   function buildQueueOrderFromState() {
-    const up = [...(S.upNext || [])];
-    const filtered = [...(S.queue || [])];
-    const curId = getCurrentTrack()?.id || (S.qi >= 0 ? S.queue[S.qi] : '') || '';
+    const curTrack = getCurrentTrack();
+    const curId = curTrack?.id || (S.qi >= 0 ? S.queue[S.qi] : '') || '';
+    const up = (S.upNext || []).filter((x) => x && x !== curId);
+    const filtered = (S.queue || []).filter(Boolean);
     const curPos = curId ? filtered.indexOf(curId) : -1;
-    const main = curPos > 0 ? [...filtered.slice(curPos), ...filtered.slice(0, curPos)] : filtered;
-    const headId = curId || main[0] || '';
-    const tailContext = headId ? main.slice(main[0] === headId ? 1 : 0) : main;
+    let tailContext = [];
+    if (curPos >= 0 && filtered.length > 1) {
+      tailContext = [...filtered.slice(curPos + 1), ...filtered.slice(0, curPos)];
+    } else if (Array.isArray(S.spLiveNextIds) && S.spLiveNextIds.length) {
+      tailContext = S.spLiveNextIds.filter((x) => x && x !== curId);
+    } else if (curPos >= 0) {
+      tailContext = filtered.slice(curPos + 1);
+    }
+    const main = curId ? [curId, ...tailContext] : [...tailContext];
+    const headId = curId || tailContext[0] || '';
     const all = headId ? [headId, ...up, ...tailContext] : [...up, ...tailContext];
     return {
       headId,
@@ -11489,6 +12616,10 @@
         return;
       }
       tracksWrap.appendChild(el('h3', { text: 'Popular', style: opts.spn ? 'font-size:18px;font-weight:700;margin:4px 0 12px' : 'margin:10px 0 8px' }));
+      if (typeof opts.renderTracks === 'function') {
+        opts.renderTracks(tracksWrap, tracks.slice(0, 15), ids);
+        return;
+      }
       tracks.slice(0, 15).forEach((tr, idx) => {
         tracksWrap.appendChild(opts.spn ? makeNormalTrackRow(tr, ids, null, idx + 1) : makeChordlyRow(tr, { ctxIds: ids }));
       });
@@ -12495,8 +13626,15 @@
     }
   }
 
+  function getDesktopDspStatus() {
+    const isDrm = Boolean(IS_DESKTOP_EXT && S.engine === 'spotify' && SP_MEDIA.audioEl && SP_MEDIA.audioEl.mediaKeys);
+    const isLive = Boolean(audioCtx && (S.engine === 'local' || (SP_MEDIA.audioEl && !SP_MEDIA.audioEl.mediaKeys && wiredMediaMap.get(SP_MEDIA.audioEl))));
+    return { isDrm, isLive };
+  }
+
   function openAudioFxModal(onBack) {
     const curSpatial = PR.spatialMode === '8d' ? '8d' : (PR.spatialMode === 'atmos' ? 'atmos' : 'off');
+    const dspSt = getDesktopDspStatus();
     const spatialLbl = el('div', { className: 'eq-sec-lbl', style: 'margin-top:2px' }, [
       el('span', { text: 'Spatial Mode' }),
     ]);
@@ -12524,7 +13662,14 @@
       return card;
     }));
 
-    const nodes = [buildEqModeSwitcherTabs('fx', onBack), spatialLbl, spatialGrid];
+    const nodes = [buildEqModeSwitcherTabs('fx', onBack)];
+    if (IS_DESKTOP_EXT && dspSt.isDrm) {
+      nodes.push(el('div', {
+        style: 'padding:10px 12px;margin-bottom:10px;border-radius:12px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.28);font-size:12px;line-height:1.4;color:#f59e0b',
+        text: 'Widevine DRM is active on this Spotify stream. Chrome isolates DRM audio from WebAudio 8D/Atmos/EQ filters; Playback Speed & Volume work live, and full DSP engages automatically on Local or non-DRM streams.',
+      }));
+    }
+    nodes.push(spatialLbl, spatialGrid);
 
     if (curSpatial === '8d') {
       const speedSeg = el('div', { className: 'ch-seg', style: 'margin-bottom:12px' }, [
@@ -14012,16 +15157,56 @@
     populateSearchResultsBox(srBox);
   }
 
+  let lastChordlyScrollTs = 0;
+  let deferredHomeLibTimer = null;
+  function computeHomeRenderSig() {
+    const shelves = Array.isArray(S.spHomeShelves) ? S.spHomeShelves : [];
+    const pls = Array.isArray(S.spPl) ? S.spPl : [];
+    const trks = Array.isArray(S.tracks) ? S.tracks : [];
+    const recs = Array.isArray(S.spRecent) ? S.spRecent : [];
+    const heroUris = [
+      ...shelves.flatMap((sh) => sh?.items || []).slice(0, 6).map((x) => x?.uri || x?.id || x?.name || x?.title || ''),
+      ...pls.slice(0, 4).map((p) => `${p?.id || ''}:${p?.cover || ''}`),
+      ...trks.slice(0, 4).map((t) => `${t?.id || ''}:${t?.cover || ''}`),
+    ].join('|');
+    const recIds = (recs.length ? recs : trks.slice(0, 5).map((t) => t?.id || '')).slice(0, 5).join(',');
+    const av = AUTH.avatarUrl || '';
+    return `${AUTH.isAnonymous ? 1 : 0}|${S.guestDismissed ? 1 : 0}|${av}|${shelves.length}|${pls.length}|${trks.length}|${recIds}|${heroUris}`;
+  }
+
   function renderView(tab) {
     const view = document.getElementById('view');
     if (!view) return;
-    clearEl(view);
-    if (tab === 'home') renderHomeView(view);
-    else if (tab === 'explore') renderExploreView(view);
-    else if (tab === 'radio') renderRadioView(view);
-    else if (tab === 'lib') renderLibView(view);
-    else if (tab === 'search') renderSearchView(view);
-    else if (tab === 'settings') renderChordlySettingsPage(view);
+    if (tab === 'home') {
+      const nextSig = computeHomeRenderSig();
+      if (view.dataset.renderedTab === 'home' && view.dataset.homeSig === nextSig && view.children.length > 0) {
+        return;
+      }
+      view.dataset.homeSig = nextSig;
+    } else {
+      delete view.dataset.homeSig;
+    }
+    const sameTab = view.dataset.renderedTab === tab;
+    const prevTop = sameTab ? view.scrollTop : 0;
+    const prevHs = sameTab ? Array.from(view.querySelectorAll('.hs')).map((h) => h.scrollLeft) : [];
+    const frag = document.createDocumentFragment();
+    if (tab === 'home') renderHomeView(frag);
+    else if (tab === 'explore') renderExploreView(frag);
+    else if (tab === 'radio') renderRadioView(frag);
+    else if (tab === 'lib') renderLibView(frag);
+    else if (tab === 'search') renderSearchView(frag);
+    else if (tab === 'settings') renderChordlySettingsPage(frag);
+    view.dataset.renderedTab = tab;
+    view.replaceChildren(frag);
+    if (sameTab) {
+      if (prevTop > 0) view.scrollTop = prevTop;
+      if (prevHs.length) {
+        const nextHs = view.querySelectorAll('.hs');
+        for (let i = 0; i < prevHs.length && i < nextHs.length; i++) {
+          if (prevHs[i] > 0) nextHs[i].scrollLeft = prevHs[i];
+        }
+      }
+    }
   }
 
   function refreshSpnIfActive(targets) {
@@ -14039,22 +15224,44 @@
       try { pageWin.__mpDesktopUi.onRenderViews(); } catch { }
     }
   }
+  function scheduleChordlyCoalescedRender(targets) {
+    if (IS_DESKTOP_EXT) return;
+    const view = document.getElementById('view');
+    if (!view || !targets.includes(S.view)) return;
+    if (view.children.length === 0) {
+      renderView(S.view);
+      return;
+    }
+    if (deferredHomeLibTimer) clearTimeout(deferredHomeLibTimer);
+    const sinceScroll = Date.now() - lastChordlyScrollTs;
+    const delayMs = sinceScroll < 360 ? 380 - sinceScroll : 180;
+    deferredHomeLibTimer = setTimeout(() => {
+      deferredHomeLibTimer = null;
+      if (targets.includes(S.view)) {
+        if (Date.now() - lastChordlyScrollTs < 320) {
+          scheduleChordlyCoalescedRender(targets);
+        } else {
+          renderView(S.view);
+        }
+      }
+    }, delayMs);
+  }
   function renderHomeIfVisible() {
-    if (!IS_DESKTOP_EXT && S.view === 'home') renderView('home');
+    scheduleChordlyCoalescedRender(['home']);
     if (PR.peekWeb && spnInitialRendered) renderNormalHome();
     if (IS_DESKTOP_EXT && pageWin.__mpDesktopUi && typeof pageWin.__mpDesktopUi.onRenderViews === 'function') {
       try { pageWin.__mpDesktopUi.onRenderViews('home'); } catch { }
     }
   }
   function renderLibIfVisible() {
-    if (!IS_DESKTOP_EXT && S.view === 'lib') renderView('lib');
+    scheduleChordlyCoalescedRender(['lib']);
     refreshSpnIfActive(['library', 'playlist']);
     if (IS_DESKTOP_EXT && pageWin.__mpDesktopUi && typeof pageWin.__mpDesktopUi.onRenderViews === 'function') {
       try { pageWin.__mpDesktopUi.onRenderViews('lib'); } catch { }
     }
   }
   function renderHomeAndLibIfVisible() {
-    if (!IS_DESKTOP_EXT && (S.view === 'home' || S.view === 'lib')) renderView(S.view);
+    scheduleChordlyCoalescedRender(['home', 'lib']);
     refreshSpnIfActive(['home', 'library', 'playlist']);
     if (IS_DESKTOP_EXT && pageWin.__mpDesktopUi && typeof pageWin.__mpDesktopUi.onRenderViews === 'function') {
       try { pageWin.__mpDesktopUi.onRenderViews(); } catch { }
@@ -14644,11 +15851,13 @@
 
   /* ================== CHORDLY MODALS & SHEETS ================== */
   let pendingPickTrack = null;
-  function openModal(titleText, bodyChildren, afterFn) {
+  function openModal(titleText, bodyChildren, afterFn, modalOpts = null) {
     const wrap = document.getElementById('ch-modal');
     const card = document.getElementById('ch-modal-card');
     if (!wrap || !card) return;
     clearEl(card);
+    wrap.classList.toggle('ch-modal-full', Boolean(modalOpts && modalOpts.fullScreen));
+    wrap.classList.toggle('ch-modal-dock-br', Boolean(modalOpts && modalOpts.dockBottomRight));
     const closeBtn = el('button', { type: 'button', className: 'ib', 'aria-label': 'Close' }, [svgIc('x')]);
     closeBtn.addEventListener('click', () => closeModal());
     card.appendChild(el('div', { className: 'ch-mh' }, [el('h2', { text: titleText }), closeBtn]));
@@ -14663,7 +15872,11 @@
   function closeModal() {
     stopSongInfoPipelineTimer();
     const wrap = document.getElementById('ch-modal');
-    if (wrap) wrap.classList.remove('open');
+    if (wrap) {
+      wrap.classList.remove('open');
+      wrap.classList.remove('ch-modal-full');
+      wrap.classList.remove('ch-modal-dock-br');
+    }
     resetIdleTimer();
   }
 
@@ -14843,12 +16056,15 @@
     openModal('Welcome to Spotify', kids);
   }
 
-  function makeInlineBrandLogoSvg(kind) {
+  function makeInlineBrandLogoSvg(kind, size = 44) {
+    const px = String(Math.max(16, Number(size) || 44));
     if (kind === 'lucent') {
       const svg = document.createElementNS(SVG_NS, 'svg');
       svg.setAttribute('viewBox', '0 0 64 64');
-      svg.setAttribute('width', '44');
-      svg.setAttribute('height', '44');
+      svg.setAttribute('width', px);
+      svg.setAttribute('height', px);
+      svg.style.display = 'block';
+      svg.style.flex = 'none';
       const defs = document.createElementNS(SVG_NS, 'defs');
       const g = document.createElementNS(SVG_NS, 'linearGradient');
       g.setAttribute('id', 'luc_g_inline');
@@ -14863,27 +16079,13 @@
     }
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 64 64');
-    svg.setAttribute('width', '44');
-    svg.setAttribute('height', '44');
-    svg.appendChild(buildSvgChild(['rect', { x: '2', y: '2', width: '60', height: '60', rx: '14', fill: '#0b0b0e' }]));
-    svg.appendChild(buildSvgChild(['circle', { cx: '32', cy: '32', r: '21', fill: '#1ed760' }]));
-    svg.appendChild(buildSvgChild(['path', { d: 'M21 26c7-2 16-1.5 22 2M23 33c5.5-1.5 13-1 18 1.8M24.5 39.5c4.5-1 10-.7 14 1.4', fill: 'none', stroke: '#0b0b0e', 'stroke-width': '3', 'stroke-linecap': 'round' }]));
+    svg.setAttribute('width', px);
+    svg.setAttribute('height', px);
+    svg.style.display = 'block';
+    svg.style.flex = 'none';
+    svg.appendChild(buildSvgChild(['circle', { cx: '32', cy: '32', r: '30', fill: '#1db954' }]));
+    svg.appendChild(buildSvgChild(['path', { d: 'M17 24.5c9.5-2.8 22.5-2.1 30.5 2.7M19.5 33.8c7.6-2 17.8-1.4 24.5 2.5M21.8 42.3c5.8-1.3 13.4-.9 18.6 1.9', fill: 'none', stroke: '#ffffff', 'stroke-width': '4.4', 'stroke-linecap': 'round' }]));
     return svg;
-  }
-
-  function buildBrandingSection() {
-    const logoNode = BRAND_INFO.lucentLogoUrl
-      ? el('img', { src: BRAND_INFO.lucentLogoUrl, alt: 'Lucent', style: 'width:40px;height:40px;border-radius:10px;object-fit:cover' })
-      : makeInlineBrandLogoSvg('lucent');
-    return [
-      el('div', { style: 'display:flex;align-items:center;gap:12px;padding:6px 2px 10px' }, [
-        logoNode,
-        el('div', null, [
-          el('b', { style: 'display:block;font-size:15px', text: 'Lucent' }),
-          el('small', { style: 'color:var(--mut,#a1a1aa);font-size:12.5px', text: 'Default app name and launcher icon active' }),
-        ]),
-      ]),
-    ];
   }
 
   const VOICE_DIAG_STATE = {
@@ -15119,6 +16321,20 @@
     const acctChildren = [
       profSummary,
       switchUiRow,
+      mkActionRow(
+        'Open My Spotify Profile',
+        'View your public playlists, followers & stats',
+        () => {
+          closeModal();
+          if (IS_DESKTOP_EXT && pageWin.__mpDesktopUi?.openProfile) pageWin.__mpDesktopUi.openProfile('');
+          else toast('Signed in as ' + (AUTH.displayName || AUTH.username || 'Guest'));
+        }
+      ),
+      mkActionRow(
+        'Spotify Account Overview ↗',
+        'Manage plan, security & privacy on spotify.com',
+        () => openAccountOverviewPage()
+      ),
       ...(isSignedIn || hasSavedVault ? [mkActionRow('Switch account', 'Switch between saved accounts or add another', () => openAccountSwitcherModal())] : []),
       mkActionRow(
         isSignedIn ? 'Sign out of Spotify' : 'Sign in with Spotify',
@@ -15126,7 +16342,6 @@
         () => { if (isSignedIn) ACT.sp_logout(); else startSpotifyLoginFlow(); },
         isSignedIn
       ),
-      ...(!IS_DESKTOP_EXT ? [el('div', { style: 'padding-top:10px' }, buildBrandingSection(rerender))] : []),
     ];
     targetContainer.appendChild(mkDropdownSection('acct', IS_DESKTOP_EXT ? 'Account & Desktop UI' : 'Account & App Identity', isSignedIn ? (AUTH.displayName || 'Connected') : 'Guest & UI switcher', acctChildren));
 
@@ -15199,6 +16414,42 @@
       return b;
     }));
 
+    const curAnim = PR.animMode === 'none' || PR.animMode === 'minimum' || PR.animMode === 'all'
+      ? PR.animMode
+      : (PR.rm ? 'none' : 'all');
+    const animSeg = el('div', { className: 'ch-seg', style: 'margin:8px 0 6px' }, [
+      ['all', 'All Animations'],
+      ['minimum', 'Minimum'],
+      ['none', 'No Animation'],
+    ].map(([val, lbl]) => {
+      const b = el('button', { type: 'button', className: curAnim === val ? 'on' : '', text: lbl });
+      b.addEventListener('click', () => {
+        haptic('light');
+        PR.animMode = val;
+        PR.rm = val === 'none';
+        applyPreferences();
+        rerender();
+        toast(`Animations: ${lbl}`);
+      });
+      return b;
+    }));
+
+    const extOpenSeg = el('div', { className: 'ch-seg', style: 'margin:8px 0 6px' }, [
+      ['page', 'Full Page View'],
+      ['modal', 'Quick Popup'],
+    ].map(([val, lbl]) => {
+      const curMode = PR.externalPlOpenMode === 'modal' ? 'modal' : 'page';
+      const b = el('button', { type: 'button', className: curMode === val ? 'on' : '', text: lbl });
+      b.addEventListener('click', () => {
+        haptic('light');
+        PR.externalPlOpenMode = val;
+        applyPreferences();
+        rerender();
+        toast(`External playlists open in ${lbl}`);
+      });
+      return b;
+    }));
+
     const themeChildren = [
       el('small', { style: 'display:block;color:var(--mut,#b3b3b3);margin-top:10px', text: 'Accent Theme Color' }),
       swatchRow,
@@ -15207,6 +16458,10 @@
       el('small', { style: 'display:block;color:var(--mut,#b3b3b3);margin-top:8px', text: 'App Brightness Mode' }),
       themeModeSeg,
       mkToggleRow('AMOLED Pure Black', 'True #000 background for OLED screens', Boolean(PR.amoled), () => { PR.amoled = !PR.amoled; }),
+      el('small', { style: 'display:block;color:var(--mut,#b3b3b3);margin-top:10px', text: 'Animations & Morphing' }),
+      animSeg,
+      el('small', { style: 'display:block;color:var(--mut,#b3b3b3);margin-top:10px', text: 'Stations & External Playlists Menu' }),
+      extOpenSeg,
     ];
     if (!IS_DESKTOP_EXT) {
       syncNativeDisplayRefreshInfo();
@@ -15408,7 +16663,7 @@
       const renderDesktopSettings = () => {
         const box = el('div');
         buildSettingsAccordionUI(box, { isNorm: false, onRerender: renderDesktopSettings });
-        openModal('Settings', [box]);
+        openModal('Settings', [box], null, { fullScreen: true });
       };
       renderDesktopSettings();
       return;
@@ -15438,7 +16693,10 @@
       placeholder: `My playlist #${pls.length + 1}`,
     });
     const btn = el('button', { type: 'button', className: 'ch-btn', style: 'width:100%', text: 'Create playlist' });
-    btn.addEventListener('click', async () => {
+    let submitted = false;
+    const submitNewPl = async () => {
+      if (submitted) return;
+      submitted = true;
       const name = (inp.value || '').trim() || `My playlist #${getAllPlaylists().length + 1}`;
       closeModal();
       toast('Creating playlist…');
@@ -15451,7 +16709,15 @@
       renderAllViews();
       toast(`Created "${name}"`);
       if (typeof onCreated === 'function') onCreated(spCreated || S.localPl[0]);
+    };
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        submitNewPl();
+      }
     });
+    btn.addEventListener('click', submitNewPl);
     openModal('New Playlist', [inp, btn], () => setTimeout(() => inp.focus(), 180));
   }
 
@@ -15559,12 +16825,26 @@
       makeModalLi('Play next', '', () => { closeModal(); addToUpNext(t, { front: true }); renderQueuePane(); }),
       makeModalLi('Add to Up Next', '', () => { closeModal(); addToUpNext(t); renderQueuePane(); }),
       makeModalLi('Add to playlist', '', () => openPickPlaylistForTrack(t)),
-      ...(t.artist && !isInvalidArtistName(t.artist) ? [
+      ...(t.source !== 'local' && t.artist && !isInvalidArtistName(t.artist) ? [
         makeModalLi('Go to artist', t.artist.split(',')[0].trim(), () => {
           closeModal();
           openArtistPage(t.artist.split(',')[0].trim(), { uri: t.artistUri || '', name: t.artist.split(',')[0].trim(), image: t.cover || '' });
         }),
       ] : []),
+      ...(t.albumUri ? [
+        makeModalLi('Go to album', t.album || 'Album', () => {
+          closeModal();
+          openCatalogAlbumModal({
+            id: String(t.albumUri).split(':').pop() || '',
+            uri: t.albumUri,
+            name: t.album || 'Album',
+            artist: t.artist || '',
+            image: t.cover || '',
+          }, false);
+        }),
+      ] : []),
+      makeModalLi('Equalizer & Audio FX', '', () => { closeModal(); openAudioFxModal(); }),
+      makeModalLi('Song info & audio pipeline', '', () => { closeModal(); openSongInfoModal(t); }),
       makeModalLi(isLiked ? 'Remove from Liked Songs' : 'Save to Liked Songs', '', () => {
         ACT.toggle_like_id({ id: t.id });
         closeModal();
@@ -15633,8 +16913,18 @@
         }, 220);
       }
     });
+    const uploadLocBtn = el('button', {
+      type: 'button',
+      className: 'ch-btn sec',
+      style: 'width:100%;margin-bottom:10px',
+      text: '+ Upload Local Audio Files',
+    });
+    uploadLocBtn.addEventListener('click', () => {
+      closeModal();
+      uploadLocalSongsToPlaylist(isLiked ? 'liked' : pl.id);
+    });
     fill(S.tracks);
-    openModal(`Add to ${isLiked ? 'Liked Songs' : pl.name}`, [searchInput, grp], () => setTimeout(() => searchInput.focus(), 180));
+    openModal(`Add to ${isLiked ? 'Liked Songs' : pl.name}`, [uploadLocBtn, searchInput, grp], () => setTimeout(() => searchInput.focus(), 180));
   }
 
   function openSongInfoModal(t) {
@@ -17070,13 +18360,11 @@
     if (upItems.length > 0) {
       const clearBtn = el('button', { type: 'button', className: 'spnq-clear-btn', text: 'Clear queue' });
       clearBtn.addEventListener('click', () => {
-        S.upNext = [];
+        clearUpcomingQueue();
         const sel = ensureNormalQueueSelectionSet();
         for (const k of [...sel]) { if (k.startsWith('up:')) sel.delete(k); }
-        savePlaybackResumeState(true);
         renderNormalQueue({ force: true });
         if (SPN.npOpen) renderNormalNP();
-        toast('Cleared up next queue');
       });
       qBody.appendChild(el('div', { className: 'spnq-sec-head' }, [
         el('div', { className: 'spnq-sec-title', text: 'Next in queue' }),
@@ -17249,7 +18537,7 @@
       closeNormalModal();
       openNormalLiveSearch(`${tr.artist || ''} ${tr.title} mix`.trim());
     });
-    if (tr.artist && !isInvalidArtistName(tr.artist)) {
+    if (tr.source !== 'local' && tr.artist && !isInvalidArtistName(tr.artist)) {
       const leadArtist = tr.artist.split(',')[0].trim();
       addAction('spArtist', `Go to artist (${leadArtist})`, () => {
         closeNormalModal();
@@ -18879,29 +20167,61 @@
     if (!document.body) return;
     rootMounted = true;
 
+    let pendingUploadPlId = '';
     const fileInput = el('input', {
       id: 'mp-file',
       type: 'file',
-      accept: 'audio/*',
+      accept: 'audio/*,.mp3,.m4a,.wav,.flac,.ogg,.aac,.opus',
       multiple: 'multiple',
       style: 'display:none',
     });
+    pageWin.__mpPendingUploadPlId = (plId) => { pendingUploadPlId = plId || ''; };
     fileInput.addEventListener('change', async () => {
       const files = Array.from(fileInput.files || []);
-      if (!files.length) return;
+      if (!files.length) { pendingUploadPlId = ''; return; }
+      const targetPlId = pendingUploadPlId;
+      pendingUploadPlId = '';
       const addedIds = [];
       for (const f of files) {
         const cleanTitle = (f.name || 'Local Track').replace(/\.[^.]+$/, '');
+        const parts = cleanTitle.split(' - ');
+        const trTitle = parts.length > 1 ? parts.slice(1).join(' - ').trim() : cleanTitle;
+        const trArtist = parts.length > 1 ? parts[0].trim() : 'Local file';
         const id = 'loc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
         const src = URL.createObjectURL(f);
-        upsertTrack({ id, uri: '', title: cleanTitle, artist: 'Local file', cover: '', dur: 0, source: 'local', src });
-        await idbPutTrack({ id, title: cleanTitle, artist: 'Local file', blob: f });
+        const trObj = upsertTrack({ id, uri: '', title: trTitle, artist: trArtist, album: 'Local Songs', cover: '', dur: 0, source: 'local', src });
+        try {
+          const probe = new Audio();
+          probe.preload = 'metadata';
+          probe.src = src;
+          probe.addEventListener('loadedmetadata', () => {
+            if (isFinite(probe.duration) && probe.duration > 0) {
+              trObj.dur = probe.duration;
+              renderAllViews();
+            }
+          }, { once: true });
+        } catch { }
+        await idbPutTrack({ id, title: trTitle, artist: trArtist, blob: f });
         addedIds.push(id);
       }
       fileInput.value = '';
+      if (targetPlId && targetPlId !== 'local_songs') {
+        if (targetPlId === 'liked') {
+          for (const tid of addedIds) S.liked.add(tid);
+          saveLocalMeta();
+        } else {
+          const tpl = findPlaylist(targetPlId);
+          if (tpl) {
+            for (const tid of addedIds) {
+              const tObj = getTrack(tid);
+              if (tObj) await addTrackToTargetPlaylist(tpl, tObj);
+            }
+          }
+        }
+      }
       renderAllViews();
-      if (addedIds.length) playIds(addedIds, 0);
-      toast(`Added ${addedIds.length} local track${addedIds.length > 1 ? 's' : ''}`);
+      if (!targetPlId && addedIds.length) playIds(addedIds, 0);
+      toast(`Uploaded ${addedIds.length} local song${addedIds.length > 1 ? 's' : ''}`);
     });
 
     if (IS_DESKTOP_EXT) {
@@ -19159,6 +20479,7 @@
     let scrollTick = 0;
     const rafFn = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
     scrollBox.addEventListener('scroll', () => {
+      lastChordlyScrollTs = Date.now();
       if (scrollTick) return;
       scrollTick = rafFn(() => {
         scrollTick = 0;
@@ -19227,6 +20548,7 @@
         '[data-testadtype]:not([data-testadtype="ad-type-none"]), .ButtonInner-sc-14ud5tc-0.fcsOIN, ' +
         '[data-testid="upgrade-button"], [aria-label*="Explore Premium" i], [title*="Explore Premium" i], ' +
         '[aria-label="Upgrade to Premium"], [data-testid="upsell-dialog"], [data-testid="upsell-download-app-button"], ' +
+        '[data-testid="download-button"], a[href="/download"], a[href*="/download"], [data-testid*="download-app" i], [data-testid*="install-app" i], [aria-label*="Install App" i], [title*="Install App" i], ' +
         '[data-testid="mobile-web-upsell"], [data-testid*="premium-upsell"]'
       );
       if (adNodes && adNodes.length) {
@@ -19240,19 +20562,20 @@
         });
       }
 
-      // Scan Normal Spotify Home promo cards & Explore Premium header buttons when Normal/Peek UI is active
-      if (((PR.peekWeb && !PR.extNative) || (IS_DESKTOP_EXT && PR.desktopUi === 'normal')) && (force || nowClean - lastPromoDomScanTs >= 4500)) {
+      // Always strip header Install App / Explore Premium buttons in desktop & Normal/Peek UI
+      if (((PR.peekWeb && !PR.extNative) || IS_DESKTOP_EXT) && (force || nowClean - lastPromoDomScanTs >= 2500)) {
         lastPromoDomScanTs = nowClean;
         const headerUpsells = document.querySelectorAll('header a, header button, [data-testid="global-nav-bar"] a, [data-testid="global-nav-bar"] button');
         for (const btn of headerUpsells) {
           if (btn.closest('#mp-root, #tw-shell, #tw-norm-toolbar, [data-sp-norm-hidden="1"]')) continue;
           const bt = (btn.textContent || '').trim();
-          if (/^(explore premium|upgrade to premium|get premium)$/i.test(bt)) {
+          const href = String(btn.getAttribute('href') || '');
+          if (/^(explore premium|upgrade to premium|get premium|install app|download app)$/i.test(bt) || href.includes('/download')) {
             btn.dataset.spNormHidden = '1';
             btn.style.setProperty('display', 'none', 'important');
           }
         }
-        const mainRoot = document.getElementById('main');
+        const mainRoot = ((PR.peekWeb && !PR.extNative) || (IS_DESKTOP_EXT && PR.desktopUi === 'normal')) ? document.getElementById('main') : null;
         if (mainRoot) {
           const promoTextRe = /listen without limits|try \d+ months? of premium|premium standard only|view all plans|offer ends/i;
           const candidates = mainRoot.querySelectorAll('h2, h3, p, span, a, button');
@@ -19338,25 +20661,45 @@
         canonicalSpotifyTrackUri(hItem.uri) &&
         !isSpotifyAdData({ uri: hItem.uri, title: hItem.name, track: hItem })
       );
+      const pcIsReal = Boolean(
+        pcTrack &&
+        canonicalSpotifyTrackUri(pcTrack.uri) &&
+        !isSpotifyAdData({ uri: pcTrack.uri, title: pcTrack.name, track: pcTrack })
+      );
+      const psIsReal = Boolean(
+        psTrack &&
+        canonicalSpotifyTrackUri(psTrack.uri) &&
+        !isSpotifyAdData({ uri: psTrack.uri, track: psTrack, meta: psTrack?.metadata })
+      );
+      const anyRealTrackNow = Boolean(hItemIsReal || pcIsReal || psIsReal);
       const detectedAdUri = String(
         hintAdUri ||
         (isSpotifyAdData({ uri: hItem?.uri, title: hItem?.name, track: hItem }) ? hItem?.uri : '') ||
         (!hItemIsReal && isSpotifyAdData({ uri: psTrack?.uri, track: psTrack, meta: psTrack?.metadata }) ? psTrack?.uri : '') ||
         (!hItemIsReal && isSpotifyAdData({ uri: pcTrack?.uri, title: pcTrack?.name, track: pcTrack }) ? pcTrack?.uri : '') ||
-        (!hItemIsReal && (npUri.startsWith('spotify:ad:') || npUri.startsWith('spotify:interruption:')) ? npUri : '') ||
-        (!hItemIsReal && npBarAdActive ? (npAdHref || 'spotify:ad:nowplaying') : '') ||
+        (!anyRealTrackNow && (npUri.startsWith('spotify:ad:') || npUri.startsWith('spotify:interruption:')) ? npUri : '') ||
+        (!anyRealTrackNow && npBarAdActive ? (npAdHref || 'spotify:ad:nowplaying') : '') ||
         ''
       ).trim();
       const isAdTrack = Boolean(
         directAdElementFound ||
         forceAdHint ||
         detectedAdUri ||
-        (!hItemIsReal && (
+        (!anyRealTrackNow && (
           isSpotifyAdData({ uri: dwpH, title: dwpT }) ||
           (msMeta && isSpotifyAdData({ title: msMeta.title, artist: msMeta.artist }))
         ))
       );
-      if (isAdTrack && SP_MEDIA.adActiveSince && (Date.now() - SP_MEDIA.adActiveSince > 42000) && !detectedAdUri) {
+      if (anyRealTrackNow && !detectedAdUri && !forceAdHint) {
+        if (SP_MEDIA.adActive) {
+          SP_MEDIA.adActive = false;
+          SP_MEDIA.adActiveSince = 0;
+          adAttemptByUri.clear();
+        }
+        muteSpotifyMediaForAd(false);
+        return;
+      }
+      if (isAdTrack && SP_MEDIA.adActiveSince && (Date.now() - SP_MEDIA.adActiveSince > 20000) && !detectedAdUri) {
         SP_MEDIA.adActive = false;
         SP_MEDIA.adActiveSince = 0;
         adAttemptByUri.clear();
@@ -19391,6 +20734,10 @@
           }
         }
         const now = Date.now();
+        if (now - (SP_MEDIA._lastGenericResetTs || 0) > 6000) {
+          adAttemptByUri.delete('__ad_generic__');
+          SP_MEDIA._lastGenericResetTs = now;
+        }
         const adKey = detectedAdUri || '__ad_generic__';
         const attemptsForUri = adAttemptByUri.get(adKey) || 0;
         const disallowList = hSt?.restrictions?.disallowSkippingNextReasons;
@@ -19816,17 +21163,22 @@
       }
     }
 
-    const hItemIsRealTrack = Boolean(
-      hItem &&
-      hItem.type === 'track' &&
-      canonicalSpotifyTrackUri(hItem.uri) &&
-      !isSpotifyAdData({ uri: hItem.uri, title: hItem.name, track: hItem })
+    const pcTrackForAd = getMwebPlaybackCurrent()?.track_window?.current_track;
+    const psTrackForAd = SP_MEDIA.lastConnectState?.track;
+    const anyRealTrackNow = Boolean(
+      (hItem && hItem.type === 'track' && canonicalSpotifyTrackUri(hItem.uri) && !isSpotifyAdData({ uri: hItem.uri, title: hItem.name, track: hItem })) ||
+      (pcTrackForAd && canonicalSpotifyTrackUri(pcTrackForAd.uri) && !isSpotifyAdData({ uri: pcTrackForAd.uri, title: pcTrackForAd.name, track: pcTrackForAd })) ||
+      (psTrackForAd && canonicalSpotifyTrackUri(psTrackForAd.uri) && !isSpotifyAdData({ uri: psTrackForAd.uri, track: psTrackForAd, meta: psTrackForAd?.metadata }))
     );
-    if (hItemIsRealTrack && SP_MEDIA.adActive) {
+    if (anyRealTrackNow && SP_MEDIA.adActive) {
       SP_MEDIA.adActive = false;
       SP_MEDIA.adActiveSince = 0;
       SP_MEDIA.intendedPlayTs = Date.now();
       SP_MEDIA.stallRecoveryCount = 0;
+      adAttemptByUri.clear();
+      muteSpotifyMediaForAd(false);
+    } else if (!SP_MEDIA.adActive) {
+      // Ensure stray muted elements recover even if muted transiently
       muteSpotifyMediaForAd(false);
     }
     const rawAdMeta = isSpotifyAdData({
@@ -19835,13 +21187,13 @@
       track: hItem || pcTrack || ps?.track,
       meta: psMeta,
     });
-    const isActualAdNow = !hItemIsRealTrack && rawAdMeta;
+    const isActualAdNow = !anyRealTrackNow && rawAdMeta;
     const liveIsAd =
       PR.adBlock !== false &&
-      !hItemIsRealTrack &&
+      !anyRealTrackNow &&
       (SP_MEDIA.adActive || rawAdMeta);
     if (liveIsAd) {
-      handleSpotifyAudioAds(true);
+      handleSpotifyAudioAds(Boolean(isActualAdNow));
       updatePlayStateOnly();
       return;
     }
@@ -19960,12 +21312,65 @@
       if (changed && (uri || title)) {
         fadeInTrackKey = uri || title;
         lastCrossfadeStepKey = '';
+        if (Array.isArray(S.upNext) && S.upNext.length && (id || uri)) {
+          S.upNext = S.upNext.filter((x) => x !== id && x !== uri);
+        }
         applyEqAndFxSettings();
         upsertTrack(S.spActiveTrack);
         recordRecentTrack(id);
         ensureLyricsForCurrent();
         refreshQueueViewsIfOpen();
       }
+      try {
+        const rawNext =
+          (Array.isArray(hSt?.nextTracks) && hSt.nextTracks) ||
+          (Array.isArray(pc?.track_window?.next_tracks) && pc.track_window.next_tracks) ||
+          (Array.isArray(ps?.next_tracks) && ps.next_tracks) ||
+          [];
+        const nextIds = [];
+        for (const item of rawNext) {
+          if (!item) continue;
+          const nUri = canonicalSpotifyTrackUri(item.uri);
+          if (!nUri || isSpotifyAdData({ uri: nUri, title: item.name || item.metadata?.title, track: item, meta: item.metadata })) continue;
+          const nId = nUri.split(':').pop();
+          if (!nId || nId === id || nextIds.includes(nId)) continue;
+          const existing = getTrack(nId);
+          const nTitle = item.name || item.metadata?.title || existing?.title || '';
+          if (!nTitle) continue;
+          const nArtist =
+            (Array.isArray(item.artists) ? item.artists.map((a) => a?.name || a?.profile?.name || '').filter(Boolean).join(', ') : '') ||
+            item.metadata?.artist_name ||
+            existing?.artist ||
+            'Spotify';
+          const nArt =
+            item.images?.[0]?.url ||
+            item.album?.images?.[0]?.url ||
+            item.metadata?.image_xlarge_url ||
+            item.metadata?.image_large_url ||
+            item.metadata?.image_url ||
+            existing?.cover ||
+            '';
+          upsertTrack({
+            id: nId,
+            uri: nUri,
+            title: nTitle,
+            artist: nArtist,
+            album: item.album?.name || item.metadata?.album_title || existing?.album || 'Spotify',
+            cover: upgradeSpotifyArtUrl(nArt),
+            dur: item.duration?.milliseconds ? item.duration.milliseconds / 1000 : (item.duration_ms ? item.duration_ms / 1000 : (existing?.dur || 0)),
+            source: 'spotify',
+          });
+          nextIds.push(nId);
+          if (nextIds.length >= 40) break;
+        }
+        const prevSig = Array.isArray(S.spLiveNextIds) ? S.spLiveNextIds.join(',') : '';
+        const nextSig = nextIds.join(',');
+        const queueWasCleared = Boolean(S._clearedQueueTrackUri && uri && S._clearedQueueTrackUri === uri);
+        if (!queueWasCleared && prevSig !== nextSig) {
+          S.spLiveNextIds = nextIds;
+          refreshQueueViewsIfOpen();
+        }
+      } catch { }
       const curPos = getCurrentPosition();
       const curDur = getCurrentDuration();
       const nowPollTs = Date.now();
@@ -20215,10 +21620,7 @@
   function ensureVoiceOverlay() {
     let ov = document.getElementById('mp-voice-overlay');
     if (ov) return ov;
-    const logoUrl = BRAND_INFO.lucentLogoUrl || '';
-    const logoNode = logoUrl
-      ? el('img', { src: logoUrl, alt: 'Lucent' })
-      : makeInlineBrandLogoSvg('lucent');
+    const logoNode = makeBrandLogoNode(44);
 
     ov = el('div', { id: 'mp-voice-overlay', role: 'dialog', 'aria-label': 'Voice Assistant' }, [
       el('div', { className: 'mp-vo-orb-wrap' }, [
@@ -20996,6 +22398,612 @@
     },
   };
 
+  function getCanvasVideoInfoForCurrent() {
+    try {
+      const cur = getCurrentTrack();
+      if (!cur) return { el: null, src: '', directUrl: '', hasVideo: false, pending: false };
+      const uri = String(cur?.uri || cur?.id || '');
+      const tid = uri.includes(':') ? uri.split(':').pop() : uri;
+      const freeKey = uri || `${cur?.title || ''}|${cur?.artist || ''}`;
+      if (freeKey && SP_MEDIA._trackCanvasKey !== freeKey) {
+        SP_MEDIA._trackCanvasKey = freeKey;
+        try {
+          if (!SP_MEDIA._staleCanvasVideoMap) SP_MEDIA._staleCanvasVideoMap = new WeakMap();
+          document.querySelectorAll('video').forEach((v) => {
+            if (!v.closest('#tw-shell, #tw-fs, #mp-root') && (!v.dataset || v.dataset.mpLocal !== '1')) {
+              SP_MEDIA._staleCanvasVideoMap.set(v, String(v.currentSrc || v.src || ''));
+            }
+          });
+        } catch { }
+      }
+      let stateCanvas = '';
+      try {
+        const st = getMwebBridges().mwebStore?.getState?.();
+        const stTrack = st?.playback?.track;
+        const stMatches = !uri || !stTrack?.uri || stTrack.uri === uri || (tid && stTrack.uri.endsWith(`:${tid}`));
+        const csTrack = SP_MEDIA.lastConnectState?.track;
+        const csMatches = !uri || !csTrack?.uri || csTrack.uri === uri || (tid && csTrack.uri.endsWith(`:${tid}`));
+        stateCanvas = (stMatches && stTrack?.metadata?.['canvas.url'])
+          || (csMatches && csTrack?.metadata?.['canvas.url'])
+          || '';
+        if (stateCanvas && uri) SP_MEDIA.canvasUrls.set(uri, stateCanvas);
+      } catch { }
+      const spotifyUrl = stateCanvas || (uri && SP_MEDIA.canvasUrls.get(uri)) || (tid && SP_MEDIA.canvasUrls.get(tid)) || '';
+      const pool = [];
+      const seen = new Set();
+      document.querySelectorAll('video').forEach((v) => { if (!seen.has(v)) { seen.add(v); pool.push(v); } });
+      if (SP_MEDIA.mediaEls) {
+        for (const m of SP_MEDIA.mediaEls) {
+          if (m && String(m.tagName || '').toUpperCase() === 'VIDEO' && !seen.has(m)) { seen.add(m); pool.push(m); }
+        }
+      }
+      let bestEl = null;
+      let bestScore = -1;
+      for (const v of pool) {
+        if (!v || (v.dataset && v.dataset.mpLocal === '1')) continue;
+        if (v.closest && v.closest('#tw-shell, #tw-fs, #mp-root')) continue;
+        if (v === SP_MEDIA.audioEl || v === SP_MEDIA.streamerPlayer?._player) continue;
+        const s = String(v.currentSrc || v.src || '');
+        const hasLoadedFrames = Boolean(v.readyState >= 2 && v.videoWidth > 0);
+        if (!s && !hasLoadedFrames) continue;
+        const inCanvasWrap = Boolean(v.closest && v.closest('[data-testid*="canvas" i], [class*="canvas" i], [class*="Canvas"]'));
+        const isCanvasLike = isCanvasVideoEl(v) || inCanvasWrap;
+        if (!isCanvasLike) continue;
+        const staleSrc = SP_MEDIA._staleCanvasVideoMap?.get(v);
+        if (!spotifyUrl && staleSrc !== undefined && staleSrc === s) continue;
+        if (!spotifyUrl && SP_MEDIA.trackSwitchTs && (Date.now() - SP_MEDIA.trackSwitchTs) < 1100) continue;
+        const score = (s ? 10 : 0) + (v.readyState >= 2 ? 6 : 0) + (v.videoWidth > 0 ? 4 : 0) + (inCanvasWrap ? 3 : 0) + (!v.paused ? 2 : 0);
+        if (score > bestScore) { bestScore = score; bestEl = v; }
+      }
+      const elSrc = bestEl ? String(bestEl.currentSrc || bestEl.src || '') : '';
+      const freeUrl = (!spotifyUrl && !bestEl && freeKey) ? (SP_MEDIA.freeVideoUrls.get(freeKey) || '') : '';
+      const hasVideo = Boolean(spotifyUrl || bestEl || freeUrl);
+      return {
+        el: bestEl,
+        src: spotifyUrl || elSrc || freeUrl || '',
+        directUrl: spotifyUrl || freeUrl || '',
+        hasVideo,
+        pending: Boolean(freeKey && SP_MEDIA.freeVideoPending.has(freeKey)),
+      };
+    } catch {
+      return { el: null, src: '', directUrl: '', hasVideo: false, pending: false };
+    }
+  }
+
+  async function removeTrackFromSpecificPlaylist(plOrId, tr) {
+    if (!tr) return false;
+    const plId = typeof plOrId === 'string' ? plOrId : plOrId?.id;
+    const prevOpen = S.open;
+    S.open = plId;
+    try {
+      await ACT.rm_from_open({ id: tr.id });
+    } finally {
+      S.open = prevOpen;
+    }
+    return true;
+  }
+
+  async function addTracksToPlaylistBulk(targetPl, tracks) {
+    if (!targetPl || !Array.isArray(tracks) || !tracks.length) return 0;
+    if (targetPl.id === 'local_songs') {
+      toast('Imported device songs appear automatically in Local Songs');
+      return 0;
+    }
+    await ensurePlaylistIdsLoadedForDupCheck(targetPl);
+    if (!targetPl.ids) targetPl.ids = [];
+    const urisToAdd = [];
+    let added = 0;
+    for (const tr of tracks) {
+      if (!tr || isTrackInPlaylist(targetPl, tr)) continue;
+      const canonicalId = normalizeTrackIdForCompare(tr) || tr.id;
+      const addId = tr.source === 'local' ? (tr.id || canonicalId) : canonicalId;
+      if (!addId) continue;
+      if (!targetPl.ids.includes(addId)) targetPl.ids.push(addId);
+      if (tr.source !== 'local' && targetPl.isSpotify && (tr.uri || canonicalId)) {
+        urisToAdd.push(tr.uri || `spotify:track:${canonicalId}`);
+      } else if (targetPl.isSpotify) {
+        if (!localMeta.plExtras || typeof localMeta.plExtras !== 'object') localMeta.plExtras = {};
+        const list = Array.isArray(localMeta.plExtras[targetPl.id]) ? localMeta.plExtras[targetPl.id] : [];
+        if (!list.includes(addId)) list.push(addId);
+        localMeta.plExtras[targetPl.id] = list;
+      }
+      added++;
+    }
+    if (targetPl.isSpotify && urisToAdd.length) {
+      for (let i = 0; i < urisToAdd.length; i += 50) {
+        await mutateSpotifyPlaylistTracks(targetPl.id, 'ADD', urisToAdd.slice(i, i + 50));
+      }
+    } else if (!targetPl.isSpotify || added > 0) {
+      saveLocalMeta();
+    }
+    if (added > 0) {
+      targetPl.count = Math.max(targetPl.count || 0, targetPl.ids.length);
+      renderLibIfVisible();
+      toast(`Added ${added} song${added === 1 ? '' : 's'} to ${targetPl.name}`);
+    } else {
+      toast(`All songs are already in ${targetPl.name}`);
+    }
+    return added;
+  }
+
+  function isTrackExcludedFromTaste(tr) {
+    if (!tr) return false;
+    const key = normalizeTrackIdForCompare(tr) || tr.id;
+    return Array.isArray(PR.excludedTrackIds) && PR.excludedTrackIds.includes(key);
+  }
+
+  function toggleTrackTasteProfile(tr) {
+    if (!tr) return false;
+    const key = normalizeTrackIdForCompare(tr) || tr.id;
+    if (!key) return false;
+    if (!Array.isArray(PR.excludedTrackIds)) PR.excludedTrackIds = [];
+    const idx = PR.excludedTrackIds.indexOf(key);
+    const excluded = idx === -1;
+    if (excluded) PR.excludedTrackIds.push(key);
+    else PR.excludedTrackIds.splice(idx, 1);
+    savePR();
+    toast(excluded ? 'Excluded from your taste profile' : 'Included in your taste profile');
+    return excluded;
+  }
+
+  function isPlaylistExcludedFromTaste(pl) {
+    const id = typeof pl === 'string' ? pl : pl?.id;
+    return Boolean(id && Array.isArray(PR.excludedPlIds) && PR.excludedPlIds.includes(id));
+  }
+
+  function togglePlaylistTasteProfile(pl) {
+    const id = typeof pl === 'string' ? pl : pl?.id;
+    if (!id) return false;
+    if (!Array.isArray(PR.excludedPlIds)) PR.excludedPlIds = [];
+    const idx = PR.excludedPlIds.indexOf(id);
+    const excluded = idx === -1;
+    if (excluded) PR.excludedPlIds.push(id);
+    else PR.excludedPlIds.splice(idx, 1);
+    savePR();
+    toast(excluded ? 'Excluded from your taste profile' : 'Included in your taste profile');
+    return excluded;
+  }
+
+  function isPlaylistPinned(plId) {
+    return Boolean(plId && Array.isArray(PR.pinnedPlIds) && PR.pinnedPlIds.includes(plId));
+  }
+
+  async function togglePinPlaylist(plId) {
+    if (!plId) return false;
+    if (!Array.isArray(PR.pinnedPlIds)) PR.pinnedPlIds = [];
+    const idx = PR.pinnedPlIds.indexOf(plId);
+    const nowPinned = idx === -1;
+    if (nowPinned) PR.pinnedPlIds.unshift(plId);
+    else PR.pinnedPlIds.splice(idx, 1);
+    savePR();
+    const pl = findPlaylist(plId);
+    const uri = plId === 'liked'
+      ? (AUTH.username ? `spotify:user:${AUTH.username}:collection` : 'spotify:collection')
+      : (pl?.uri || '');
+    if (uri && AUTH.isAnonymous !== true) {
+      const op = nowPinned ? 'pinLibraryItem' : 'unpinLibraryItem';
+      pathfinderQuery(op, GQL_OPS[op], { uris: [uri] }).catch(() => { });
+    }
+    renderLibIfVisible();
+    toast(nowPinned ? 'Pinned to Your Library' : 'Unpinned from Your Library');
+    return nowPinned;
+  }
+
+  function isPlaylistInProfile(pl) {
+    const id = typeof pl === 'string' ? pl : pl?.id;
+    return !(id && Array.isArray(PR.profileHiddenPlIds) && PR.profileHiddenPlIds.includes(id));
+  }
+
+  async function togglePlaylistProfileVisibility(pl) {
+    const id = typeof pl === 'string' ? pl : pl?.id;
+    if (!id) return true;
+    if (!Array.isArray(PR.profileHiddenPlIds)) PR.profileHiddenPlIds = [];
+    const idx = PR.profileHiddenPlIds.indexOf(id);
+    const nowHidden = idx === -1;
+    if (nowHidden) PR.profileHiddenPlIds.push(id);
+    else PR.profileHiddenPlIds.splice(idx, 1);
+    savePR();
+    const plObj = typeof pl === 'object' ? pl : findPlaylist(id);
+    if (plObj?.isSpotify && AUTH.isAnonymous !== true) {
+      const plUri = plObj.uri || `spotify:playlist:${plObj.id}`;
+      callSpotifyService('PlaylistAPI', nowHidden ? 'unpublishFromProfile' : 'publishToProfile', plUri).catch(() => { });
+    }
+    toast(nowHidden ? 'Removed from profile' : 'Added to profile');
+    return !nowHidden;
+  }
+
+  async function togglePlaylistCollaborative(pl) {
+    if (!pl || !pl.id) return { ok: false, url: '' };
+    if (!Array.isArray(PR.collabPlIds)) PR.collabPlIds = [];
+    const isCollab = Boolean(pl.collaborative || PR.collabPlIds.includes(pl.id));
+    const nextCollab = !isCollab;
+    pl.collaborative = nextCollab;
+    PR.collabPlIds = PR.collabPlIds.filter((x) => x !== pl.id);
+    if (nextCollab) PR.collabPlIds.push(pl.id);
+    savePR();
+    if (pl.isSpotify && AUTH.isAnonymous !== true) {
+      const plUri = pl.uri || `spotify:playlist:${pl.id}`;
+      try {
+        await callSpotifyService('PlaylistPermissionsAPI', 'setBasePermission', plUri, nextCollab ? 'CONTRIBUTOR' : (pl.isPublic === false ? 'BLOCKED' : 'VIEWER')).catch(() => { });
+        await pageFetch(`https://api.spotify.com/v1/playlists/${encodeURIComponent(pl.id)}`, {
+          method: 'PUT',
+          headers: spHeaders(true),
+          body: JSON.stringify({ collaborative: nextCollab, public: nextCollab ? false : (pl.isPublic !== false) }),
+        }).catch(() => { });
+      } catch { }
+    }
+    const inviteUrl = pl.uri?.includes(':playlist:') ? `https://open.spotify.com/playlist/${pl.id}?pt=collab` : '';
+    if (inviteUrl && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(inviteUrl).catch(() => { });
+    }
+    toast(nextCollab ? 'Collaboration enabled · Invite link copied' : 'Collaboration disabled');
+    return { ok: true, collaborative: nextCollab, url: inviteUrl };
+  }
+
+  function getPlaylistFolders() {
+    if (!Array.isArray(PR.plFolders)) PR.plFolders = [];
+    if (!PR.plFolderMap || typeof PR.plFolderMap !== 'object') PR.plFolderMap = {};
+    return PR.plFolders;
+  }
+
+  async function createPlaylistFolder(name) {
+    const clean = String(name || '').trim() || `New Folder #${getPlaylistFolders().length + 1}`;
+    let uri = '';
+    if (AUTH.isAnonymous !== true) {
+      try {
+        const res = await callSpotifyService('RootlistAPI', 'createFolder', clean, { before: 'start' });
+        uri = (typeof res === 'string' ? res : res?.uri) || '';
+      } catch { }
+    }
+    const folder = {
+      id: uri ? (uri.split(':').pop() || `fld_${Date.now()}`) : `fld_${Date.now()}`,
+      uri,
+      name: clean,
+      expanded: true,
+    };
+    getPlaylistFolders().unshift(folder);
+    savePR();
+    renderLibIfVisible();
+    toast(`Created folder "${clean}"`);
+    return folder;
+  }
+
+  function renamePlaylistFolder(folderId, newName) {
+    const clean = String(newName || '').trim();
+    if (!clean) return false;
+    const f = getPlaylistFolders().find((x) => x.id === folderId);
+    if (!f) return false;
+    f.name = clean;
+    savePR();
+    if (f.uri && AUTH.isAnonymous !== true) {
+      callSpotifyService('RootlistAPI', 'renameFolder', f.uri, clean).catch(() => { });
+    }
+    renderLibIfVisible();
+    toast(`Renamed folder to "${clean}"`);
+    return true;
+  }
+
+  function deletePlaylistFolder(folderId) {
+    PR.plFolders = getPlaylistFolders().filter((x) => x.id !== folderId);
+    if (PR.plFolderMap && typeof PR.plFolderMap === 'object') {
+      for (const k of Object.keys(PR.plFolderMap)) {
+        if (PR.plFolderMap[k] === folderId) delete PR.plFolderMap[k];
+      }
+    }
+    savePR();
+    renderLibIfVisible();
+    toast('Folder removed');
+  }
+
+  async function movePlaylistToFolder(plId, folderId) {
+    if (!plId) return false;
+    if (!PR.plFolderMap || typeof PR.plFolderMap !== 'object') PR.plFolderMap = {};
+    if (folderId) {
+      PR.plFolderMap[plId] = folderId;
+      const folder = getPlaylistFolders().find((x) => x.id === folderId);
+      const pl = findPlaylist(plId);
+      if (folder?.uri && pl?.uri && AUTH.isAnonymous !== true) {
+        callSpotifyService('RootlistAPI', 'move', [{ uri: pl.uri }], { after: folder.uri }).catch(() => { });
+      }
+      toast(`Moved to "${folder?.name || 'folder'}"`);
+    } else {
+      delete PR.plFolderMap[plId];
+      toast('Removed from folder');
+    }
+    savePR();
+    renderLibIfVisible();
+    return true;
+  }
+
+  async function deletePlaylistById(plOrId) {
+    const pl = typeof plOrId === 'string' ? findPlaylist(plOrId) : plOrId;
+    if (!pl || pl.id === 'liked' || pl.id === 'local_songs') return false;
+    if (pl.isSpotify) {
+      await deleteSpotifyPlaylistFromRootlist(pl.uri || `spotify:playlist:${pl.id}`);
+      S.spPl = S.spPl.filter((p) => p.id !== pl.id);
+    } else {
+      S.localPl = S.localPl.filter((p) => p.id !== pl.id);
+      saveLocalMeta();
+    }
+    if (Array.isArray(PR.pinnedPlIds)) PR.pinnedPlIds = PR.pinnedPlIds.filter((x) => x !== pl.id);
+    if (PR.plFolderMap && PR.plFolderMap[pl.id]) delete PR.plFolderMap[pl.id];
+    savePR();
+    if (S.open === pl.id) S.open = null;
+    renderAllViews();
+    toast(`Deleted "${pl.name || 'playlist'}"`);
+    return true;
+  }
+
+  async function fetchTrackCredits(tr) {
+    const out = {
+      title: tr?.title || 'Unknown Track',
+      artist: tr?.artist || 'Spotify',
+      album: tr?.album || 'Single',
+      performers: tr?.artist ? String(tr.artist).split(',').map((s) => s.trim()).filter(Boolean) : [],
+      writers: [],
+      producers: [],
+      sourceLabel: '',
+      releaseDate: '',
+    };
+    if (!tr) return out;
+    const uri = tr.uri || (tr.id && /^[A-Za-z0-9]{22}$/.test(tr.id) ? `spotify:track:${tr.id}` : '');
+    const tid = uri.includes(':') ? uri.split(':').pop() : '';
+    if (uri) {
+      try {
+        const gql = await pathfinderQuery(
+          'queryTrackCreditsGroupedModal',
+          GQL_OPS.queryTrackCreditsGroupedModal,
+          { trackUri: uri }
+        );
+        const cr = gql?.data?.trackUnion?.credits || gql?.data?.track?.credits || gql?.data;
+        if (cr) {
+          const roleGroups = cr.roleCredits || cr.groups || [];
+          for (const grp of roleGroups) {
+            const roleTitle = String(grp?.roleTitle || grp?.name || '').toLowerCase();
+            const names = (grp?.artists || grp?.contributors || []).map((a) => a?.name || a?.profile?.name).filter(Boolean);
+            if (!names.length) continue;
+            if (roleTitle.includes('perform')) out.performers = Array.from(new Set([...out.performers, ...names]));
+            else if (roleTitle.includes('writ') || roleTitle.includes('compos') || roleTitle.includes('lyric')) out.writers = Array.from(new Set([...out.writers, ...names]));
+            else if (roleTitle.includes('produc')) out.producers = Array.from(new Set([...out.producers, ...names]));
+          }
+          if (cr.sourceNames?.length) out.sourceLabel = cr.sourceNames.join(', ');
+        }
+      } catch { }
+    }
+    const token = await ensureToken();
+    if (token && tid && /^[A-Za-z0-9]{22}$/.test(tid)) {
+      try {
+        const r = await pageFetch(`https://api.spotify.com/v1/tracks/${encodeURIComponent(tid)}`, { headers: spHeaders(false) });
+        if (r.ok) {
+          const td = await r.json();
+          if (Array.isArray(td?.artists) && td.artists.length) {
+            out.performers = td.artists.map((a) => a.name).filter(Boolean);
+          }
+          if (td?.album?.name) out.album = td.album.name;
+          if (td?.album?.release_date) out.releaseDate = td.album.release_date;
+          if (td?.album?.label && !out.sourceLabel) out.sourceLabel = td.album.label;
+        }
+      } catch { }
+    }
+    return out;
+  }
+
+  async function resolveTrackAlbumInfo(tr) {
+    if (!tr) return null;
+    const base = {
+      id: tr.albumUri ? String(tr.albumUri).split(':').pop() : '',
+      uri: tr.albumUri || '',
+      name: tr.album || tr.title || 'Album',
+      artist: tr.artist || 'Spotify',
+      image: tr.cover || '',
+    };
+    if (base.uri) return base;
+    const tid = tr.uri ? String(tr.uri).split(':').pop() : (tr.id || '');
+    const token = await ensureToken();
+    if (token && tid && /^[A-Za-z0-9]{22}$/.test(tid)) {
+      try {
+        const r = await pageFetch(`https://api.spotify.com/v1/tracks/${encodeURIComponent(tid)}`, { headers: spHeaders(false) });
+        if (r.ok) {
+          const td = await r.json();
+          if (td?.album?.id) {
+            tr.albumUri = td.album.uri || `spotify:album:${td.album.id}`;
+            if (td.album.name) tr.album = td.album.name;
+            return {
+              id: td.album.id,
+              uri: tr.albumUri,
+              name: td.album.name || base.name,
+              artist: (td.artists || []).map((a) => a.name).filter(Boolean).join(', ') || base.artist,
+              image: pickBestImage(td.album.images) || base.image,
+              releaseDate: td.album.release_date || '',
+            };
+          }
+        }
+      } catch { }
+    }
+    try {
+      const cat = await searchSpotifyCatalog(`${tr.album || tr.title} ${String(tr.artist || '').split(',')[0]}`.trim());
+      const hit = (cat?.albums || [])[0];
+      if (hit) {
+        if (hit.uri) tr.albumUri = hit.uri;
+        return {
+          id: hit.id || '',
+          uri: hit.uri || '',
+          name: hit.name || base.name,
+          artist: hit.artist || base.artist,
+          image: hit.image || base.image,
+          releaseDate: hit.releaseDate || '',
+        };
+      }
+    } catch { }
+    return base;
+  }
+
+  async function fetchSongRadioTracks(tr) {
+    if (!tr) return [];
+    const results = [];
+    const seen = new Set();
+    const pushTrack = (x) => {
+      if (!x || !x.id || seen.has(x.id) || isTrackExcludedFromTaste(x)) return;
+      seen.add(x.id);
+      results.push(x);
+    };
+    const tid = tr.uri ? String(tr.uri).split(':').pop() : (tr.id || '');
+    const token = await ensureToken();
+    if (token && tid && /^[A-Za-z0-9]{22}$/.test(tid)) {
+      try {
+        const r = await pageFetch(`https://api.spotify.com/v1/recommendations?seed_tracks=${encodeURIComponent(tid)}&limit=30`, {
+          headers: spHeaders(false),
+        });
+        if (r.ok) {
+          const d = await r.json();
+          for (const raw of (d?.tracks || [])) {
+            const nt = normalizeTrackData(raw);
+            if (nt) pushTrack(nt);
+          }
+        }
+      } catch { }
+    }
+    if (results.length < 10) {
+      const leadArtist = String(tr.artist || '').split(',')[0].trim();
+      try {
+        const cat = await searchSpotifyCatalog(`${tr.title} ${leadArtist} radio`.trim());
+        const radioPl = (cat?.playlists || [])[0];
+        if (radioPl) {
+          const plTracks = await fetchExternalPlaylistTracks(radioPl);
+          for (const pt of plTracks) pushTrack(pt);
+        }
+        for (const ct of (cat?.tracks || [])) pushTrack(ct);
+      } catch { }
+    }
+    if (results.length < 10 && tr.artist) {
+      try {
+        const artInfo = await fetchArtistDetails(tr);
+        for (const at of (artInfo?.topTracks || [])) pushTrack(at);
+      } catch { }
+    }
+    return results;
+  }
+
+  function uploadLocalSongsToPlaylist(targetPlId = '') {
+    if (typeof pageWin.__mpPendingUploadPlId === 'function') {
+      pageWin.__mpPendingUploadPlId(targetPlId || '');
+    }
+    const fInput = document.getElementById('mp-file');
+    if (fInput) fInput.click();
+  }
+
+  function playFromQueueAt(idxInUpIds) {
+    const qOrder = buildQueueOrderFromState();
+    const upIds = qOrder.headId ? qOrder.all.slice(1) : [...qOrder.all];
+    const safeIdx = Math.max(0, Math.min(Number(idxInUpIds) || 0, upIds.length - 1));
+    const targetId = upIds[safeIdx];
+    if (!targetId) return false;
+    const curTrack = getCurrentTrack();
+    if (curTrack?.id && curTrack.id !== targetId) pushPlayedHistory(curTrack.id);
+    const remaining = upIds.slice(safeIdx + 1);
+    const upCount = qOrder.up.length;
+    if (safeIdx < upCount) {
+      // Keep remaining upNext items after targetId, and keep tailContext in S.queue
+      S.upNext = upIds.slice(safeIdx + 1, upCount);
+      const tail = upIds.slice(upCount);
+      S.queue = [targetId, ...tail];
+    } else {
+      // Played into main queue past upNext; discard songs above selected song
+      S.upNext = [];
+      S.queue = [targetId, ...remaining];
+    }
+    if ((S.shuffleMode || 'off') === 'off') S.origQueue = [...S.queue];
+    S.qi = 0;
+    S.spLiveNextIds = remaining;
+    savePlaybackResumeState(true);
+    playResolvedTrackById(targetId, {
+      contextUri: S.activeContextUri || null,
+      clearContext: !S.activeContextUri,
+      oneOff: !S.activeContextUri,
+    });
+    refreshQueueViewsIfOpen();
+    return true;
+  }
+
+  function reorderUpcomingQueue(fromIdx, toIdx) {
+    const qOrder = buildQueueOrderFromState();
+    const upIds = qOrder.headId ? qOrder.all.slice(1) : [...qOrder.all];
+    if (fromIdx < 0 || fromIdx >= upIds.length || toIdx < 0 || toIdx >= upIds.length || fromIdx === toIdx) return false;
+    let upCount = qOrder.up.length;
+    const [moved] = upIds.splice(fromIdx, 1);
+    upIds.splice(toIdx, 0, moved);
+    if (fromIdx < upCount && toIdx >= upCount) upCount = Math.max(0, upCount - 1);
+    else if (fromIdx >= upCount && toIdx < upCount) upCount = Math.min(upIds.length, upCount + 1);
+    const newAll = qOrder.headId ? [qOrder.headId, ...upIds] : upIds;
+    commitReorderedQueueList(newAll, upCount, qOrder.headId ? 1 : 0);
+    S.spLiveNextIds = upIds.slice(upCount);
+    refreshQueueViewsIfOpen();
+    return true;
+  }
+
+  function promoteQueueItemToNow(idxInUpIds) {
+    const qOrder = buildQueueOrderFromState();
+    const upIds = qOrder.headId ? qOrder.all.slice(1) : [...qOrder.all];
+    const safeIdx = Math.max(0, Math.min(Number(idxInUpIds) || 0, upIds.length - 1));
+    const targetId = upIds[safeIdx];
+    if (!targetId) return false;
+    const prevHeadId = qOrder.headId || getCurrentTrack()?.id || '';
+    const remaining = upIds.slice();
+    remaining.splice(safeIdx, 1);
+    let nextUpCount = safeIdx < qOrder.up.length ? Math.max(0, qOrder.up.length - 1) : qOrder.up.length;
+    if (prevHeadId && prevHeadId !== targetId) {
+      remaining.unshift(prevHeadId);
+      nextUpCount = Math.min(remaining.length, nextUpCount + 1);
+    }
+    S.upNext = remaining.slice(0, nextUpCount);
+    S.queue = [targetId, ...remaining.slice(nextUpCount)];
+    if ((S.shuffleMode || 'off') === 'off') S.origQueue = [...S.queue];
+    S.qi = 0;
+    S.spLiveNextIds = remaining.slice(nextUpCount);
+    savePlaybackResumeState(true);
+    playResolvedTrackById(targetId, {
+      contextUri: S.activeContextUri || null,
+      clearContext: !S.activeContextUri,
+      oneOff: !S.activeContextUri,
+    });
+    refreshQueueViewsIfOpen();
+    return true;
+  }
+
+  function removeUpcomingQueueAt(idxInUpIds) {
+    const qOrder = buildQueueOrderFromState();
+    const upIds = qOrder.headId ? qOrder.all.slice(1) : [...qOrder.all];
+    if (idxInUpIds < 0 || idxInUpIds >= upIds.length) return false;
+    const upCount = qOrder.up.length;
+    const removedId = upIds[idxInUpIds];
+    upIds.splice(idxInUpIds, 1);
+    const nextUpCount = idxInUpIds < upCount ? Math.max(0, upCount - 1) : upCount;
+    const newAll = qOrder.headId ? [qOrder.headId, ...upIds] : upIds;
+    commitReorderedQueueList(newAll, nextUpCount, qOrder.headId ? 1 : 0);
+    if (Array.isArray(S.spLiveNextIds)) {
+      S.spLiveNextIds = S.spLiveNextIds.filter((x) => x !== removedId);
+    }
+    refreshQueueViewsIfOpen();
+    return true;
+  }
+
+  function clearUpcomingQueue() {
+    const cur = getCurrentTrack();
+    const curId = cur?.id || '';
+    const curUri = canonicalSpotifyTrackUri(cur?.uri || curId);
+    S.upNext = [];
+    S.queue = curId ? [curId] : [];
+    if ((S.shuffleMode || 'off') === 'off') S.origQueue = [...S.queue];
+    S.qi = 0;
+    S.spLiveNextIds = [];
+    if (curUri) S._clearedQueueTrackUri = curUri;
+    callSpotifyService('PlayerAPI', 'clearQueue').catch(() => { });
+    savePlaybackResumeState(true);
+    refreshQueueViewsIfOpen();
+    toast('Cleared upcoming queue');
+    return true;
+  }
+
   if (IS_DESKTOP_EXT) {
     pageWin.__mpDesktopBridge = {
       S,
@@ -21003,6 +23011,10 @@
       AUTH,
       STATS,
       BRAND_INFO,
+      getBrandNameText,
+      getBrandLogoKind,
+      makeBrandLogoNode,
+      applyAppBranding,
       getLY: () => LY,
       getActiveLyricIdx: () => activeLyricIdx,
       getActiveLyricOffset,
@@ -21022,11 +23034,24 @@
       getCurrentDuration,
       isCurrentPaused,
       getTrack,
+      upsertTrack,
       getAllPlaylists,
       findPlaylist,
       getLocalSongsPlaylist,
       getLikedTrackIds,
       buildQueueOrderFromState,
+      playFromQueueAt,
+      promoteQueueItemToNow,
+      reorderUpcomingQueue,
+      removeUpcomingQueueAt,
+      clearUpcomingQueue,
+      getFollowedArtistsEntries,
+      fetchSpotifyUserProfile,
+      openAccountOverviewPage,
+      togglePlaylistInLibrary,
+      fetchExternalPlaylistTracks,
+      fetchUserProfile,
+      uploadLocalSongsToPlaylist,
       buildArtistPageNode,
       togglePlayPause,
       step,
@@ -21034,6 +23059,8 @@
       setVolumePct,
       cycleShuffleMode,
       setShuffleMode,
+      setSleepTimer,
+      getSleepTimerState: () => ({ minutes: S.sleep || 0, endOfTrack: Boolean(sleepEndOfTrack) }),
       ACT,
       startSpotifyPlayback,
       playIds,
@@ -21043,6 +23070,32 @@
       loadSpotifyData,
       createSpotifyPlaylist,
       mutateSpotifyPlaylistTracks,
+      updateSpotifyPlaylistDetails,
+      addTrackToTargetPlaylist,
+      addTracksToPlaylistBulk,
+      removeTrackFromSpecificPlaylist,
+      isTrackInPlaylist,
+      ensurePlaylistIdsLoadedForDupCheck,
+      showDuplicatePlaylistPopup,
+      normalizeTrackIdForCompare,
+      isTrackExcludedFromTaste,
+      toggleTrackTasteProfile,
+      isPlaylistExcludedFromTaste,
+      togglePlaylistTasteProfile,
+      isPlaylistPinned,
+      togglePinPlaylist,
+      isPlaylistInProfile,
+      togglePlaylistProfileVisibility,
+      togglePlaylistCollaborative,
+      getPlaylistFolders,
+      createPlaylistFolder,
+      renamePlaylistFolder,
+      deletePlaylistFolder,
+      movePlaylistToFolder,
+      deletePlaylistById,
+      fetchTrackCredits,
+      fetchSongRadioTracks,
+      resolveTrackAlbumInfo,
       setSpotifyTrackLiked,
       toggleFollowArtist,
       fetchHomeShelvesData,
@@ -21055,9 +23108,11 @@
       openLyricsChooserSheet,
       openLyricShareCardModal: shareLyricQuoteCard,
       openSettingsModal,
+      buildSettingsAccordionUI,
       openEqualizerModal,
       openAudioFxModal,
       openListeningStatsModal,
+      openSongInfoModal,
       openCreatePlaylistModal,
       openChordlyEditPlaylistModal,
       openAddSongsToPlaylistModal,
@@ -21067,15 +23122,76 @@
       openCatalogPlaylistModal,
       openAccountSwitcherModal,
       makeQueueReorderList,
+      makePlaylistCollageEl,
       startSpotifyLoginFlow,
       callSpotifyService,
       hasNonFlatAudioDsp,
+      getDesktopDspStatus,
+      getSpotifyCanvasVideoInfo: getCanvasVideoInfoForCurrent,
+      ensureNativeSpotifyCanvasLoaded: (opts = {}) => {
+        try {
+          if (PR.desktopUi === 'normal') return;
+          const shell = document.getElementById('tw-shell');
+          if (!shell || shell.dataset.hidden === '1') return;
+          const probeOnly = Boolean(opts && opts.probeOnly);
+          const hasDomCanvas = Array.from(document.querySelectorAll('video')).some((v) => {
+            if (v.closest('#tw-shell, #tw-fs, #mp-root') || (v.dataset && v.dataset.mpLocal === '1')) return false;
+            const s = String(v.currentSrc || v.src || '');
+            return Boolean((s || (v.readyState >= 2 && v.videoWidth > 0)) && isCanvasVideoEl(v));
+          });
+          if (!probeOnly && PR.desktopCanvasVideo !== false && !hasDomCanvas && (Date.now() - (SP_MEDIA._npvLastAttemptTs || 0) > 1800) && (SP_MEDIA._npvRetryCount || 0) < 4) {
+            const npvBtn = document.querySelector('[data-testid="control-button-npv"]');
+            if (npvBtn && npvBtn.getAttribute('aria-pressed') === 'false') {
+              SP_MEDIA._npvRetryCount = (SP_MEDIA._npvRetryCount || 0) + 1;
+              SP_MEDIA._npvLastAttemptTs = Date.now();
+              npvBtn.click();
+            }
+          }
+          if (!GQL_OPS.canvas && !GQL_OPS.queryCanvas && !GQL_OPS.getCanvas) refreshGqlHashesFromPage();
+          const cur = getCurrentTrack();
+          const uri = String(cur?.uri || (cur?.id && !String(cur.id).startsWith('loc') ? `spotify:track:${cur.id}` : ''));
+          if (uri && uri !== SP_MEDIA._lastCanvasGqlUri && (GQL_OPS.canvas || GQL_OPS.queryCanvas || GQL_OPS.getCanvas)) {
+            SP_MEDIA._lastCanvasGqlUri = uri;
+            const opName = GQL_OPS.canvas ? 'canvas' : (GQL_OPS.queryCanvas ? 'queryCanvas' : 'getCanvas');
+            pathfinderQuery(opName, GQL_OPS[opName], { uri }).then((g) => {
+              if (g) collectCanvasUrlsFromPayload(g, 0, uri);
+              if (pageWin.__mpDesktopUi?.onUpdateUI) pageWin.__mpDesktopUi.onUpdateUI();
+            }).catch(() => { });
+          }
+          const freeKey = String(cur?.uri || cur?.id || '') || (cur?.title ? `${cur.title}|${cur.artist || ''}` : '');
+          const tid = uri.includes(':') ? uri.split(':').pop() : String(cur?.id || '');
+          const hasSpotifyCanvas = Boolean(hasDomCanvas || (uri && SP_MEDIA.canvasUrls.get(uri)) || (tid && SP_MEDIA.canvasUrls.get(tid)));
+          if (
+            !hasSpotifyCanvas &&
+            cur?.title &&
+            freeKey &&
+            !SP_MEDIA.freeVideoUrls.has(freeKey) &&
+            !SP_MEDIA.freeVideoPending.has(freeKey) &&
+            typeof pageWin.AndroidMedia?.fetchMusicVideoFromFreeSources === 'function'
+          ) {
+            SP_MEDIA.freeVideoPending.add(freeKey);
+            pageWin.AndroidMedia.fetchMusicVideoFromFreeSources(cur.title, cur.artist || '').then((res) => {
+              SP_MEDIA.freeVideoPending.delete(freeKey);
+              const url = (res && res.ok && res.url) ? String(res.url) : '';
+              SP_MEDIA.freeVideoUrls.set(freeKey, url);
+              if (SP_MEDIA.freeVideoUrls.size > 80) SP_MEDIA.freeVideoUrls.delete(SP_MEDIA.freeVideoUrls.keys().next().value);
+              if (pageWin.__mpDesktopUi?.onUpdateUI) pageWin.__mpDesktopUi.onUpdateUI();
+            }).catch(() => {
+              SP_MEDIA.freeVideoPending.delete(freeKey);
+              SP_MEDIA.freeVideoUrls.set(freeKey, '');
+              if (pageWin.__mpDesktopUi?.onUpdateUI) pageWin.__mpDesktopUi.onUpdateUI();
+            });
+          }
+        } catch { }
+      },
       SHUFFLE_LABELS,
     };
+    try { pageWin.dispatchEvent(new Event('mp-desktop-bridge-ready')); } catch { }
   }
 
   async function init() {
     document.documentElement.dataset.mpExtNative = PR.extNative ? '1' : '0';
+    if (IS_DESKTOP_EXT) document.documentElement.dataset.mpExtDesktop = '1';
     document.documentElement.dataset.mpAdblock = PR.adBlock === false ? '0' : '1';
     injectStyles();
     readInitialSessionState();
@@ -21098,6 +23214,11 @@
     try {
       let baseInnerH = window.innerHeight || 0;
       const syncKbClass = (imeDp) => {
+        if (IS_DESKTOP_EXT) {
+          document.documentElement.classList.remove('kb-open');
+          document.documentElement.style.setProperty('--ime-inset', '0px');
+          return;
+        }
         const dp = Math.max(0, Number(imeDp) || 0);
         const vv = window.visualViewport;
         const vvShrink = vv && baseInnerH > 320 ? Math.max(0, baseInnerH - vv.height) : 0;
@@ -21160,10 +23281,10 @@
       ensureUiFrameLoop();
     }
 
-    // Dismiss Spotify cookie banner behind overlay if present so it never blocks controls, and stagger heavy data sync
-    setTimeout(() => {
-      try { document.getElementById('onetrust-accept-btn-handler')?.click(); } catch { }
-    }, 1200);
+    // Dismiss/remove Spotify cookie banner immediately & after hydration so it never blocks first launch
+    ensureCookieBannerHiddenStyle();
+    setTimeout(ensureCookieBannerHiddenStyle, 600);
+    setTimeout(ensureCookieBannerHiddenStyle, 1800);
 
     setTimeout(async () => {
       try {

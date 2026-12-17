@@ -2,6 +2,7 @@
 
 const ALARM_KEY = 'mp_ext_alarm_v1';
 const STORAGE_STATE_KEY = 'mp_ext_state_v1';
+const mvCache = new Map();
 
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 4500) {
   const ctrl = new AbortController();
@@ -254,6 +255,78 @@ async function syncAlarmSchedule(hour, minute, enabled) {
   return payload;
 }
 
+async function resolveMusicVideo(title, artist) {
+  const norm = (s) => String(s || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  const qTitle = norm(title);
+  if (!qTitle) return { ok: false, url: '' };
+  const rawArtists = String(artist || '').split(/,|&|\bfeat\.?\b|\bft\.?\b/i).map((a) => norm(a)).filter(Boolean);
+  const qPrimaryArtist = rawArtists[0] || norm(artist);
+  const cacheKey = `${qTitle}|${qPrimaryArtist}`;
+  if (mvCache.has(cacheKey)) return mvCache.get(cacheKey);
+
+  const q = `${String(title || '').replace(/\([^)]*\)/g, '').trim()} ${String(artist || '').split(',')[0].trim()}`.trim();
+  const countries = ['IN', 'US'];
+  let bestUrl = '';
+  let bestScore = -1;
+
+  for (const country of countries) {
+    const data = await fetchJsonWithTimeout(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=musicVideo&entity=musicVideo&country=${country}&limit=10`,
+      {},
+      5000
+    );
+    const items = Array.isArray(data?.results) ? data.results : [];
+    for (const item of items) {
+      const url = String(item?.previewUrl || '').trim();
+      if (!url || !/\.(?:m4v|mp4)(?:$|\?)/i.test(url)) continue;
+      const tNorm = norm(item.trackName || '');
+      const aNorm = norm(item.artistName || '');
+      let tScore = 0;
+      if (tNorm === qTitle) tScore = 60;
+      else if (qTitle.length >= 4 && (tNorm.includes(qTitle) || qTitle.includes(tNorm))) tScore = 36;
+      else {
+        const qWords = qTitle.split(' ').filter((w) => w.length > 2);
+        const hits = qWords.filter((w) => tNorm.includes(w)).length;
+        if (qWords.length && hits === qWords.length) tScore = 30;
+      }
+      if (tScore < 28) continue;
+
+      let aScore = 0;
+      if (!qPrimaryArtist) aScore = 20;
+      else if (rawArtists.some((a) => a && (aNorm.includes(a) || a.includes(aNorm)))) aScore = 50;
+      else {
+        const aWords = qPrimaryArtist.split(' ').filter((w) => w.length > 2);
+        if (aWords.some((w) => aNorm.includes(w))) aScore = 32;
+      }
+      if (qPrimaryArtist && aScore < 30) continue;
+
+      let resScore = 0;
+      const resMatch = url.match(/\.(\d{3,4})(?:w|x\d+)\./i);
+      const resW = resMatch ? Number(resMatch[1]) : 0;
+      if (resW >= 1920) resScore = 45;
+      else if (resW >= 1280) resScore = 30;
+      else if (resW >= 960) resScore = 15;
+      else if (resW > 0 && resW <= 720) resScore = -30;
+
+      const total = tScore + aScore + resScore;
+      if (total > bestScore) {
+        bestScore = total;
+        bestUrl = url;
+      }
+    }
+    if (bestUrl && bestScore >= 135) break;
+  }
+
+  const res = { ok: Boolean(bestUrl), url: bestUrl, source: bestUrl ? 'itunes_mv' : '' };
+  if (mvCache.size > 100) mvCache.delete(mvCache.keys().next().value);
+  mvCache.set(cacheKey, res);
+  return res;
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   const stored = await chrome.storage.local.get(STORAGE_STATE_KEY);
   const st = stored[STORAGE_STATE_KEY] || {};
@@ -287,10 +360,37 @@ chrome.notifications.onClicked.addListener(async (notifId) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
 
+  if (msg.type === 'EXT_FETCH_JSON') {
+    const url = String(msg.url || '');
+    if (!/^https:\/\/[a-z0-9.-]*spotify\.com\//i.test(url)) {
+      sendResponse({ ok: false, status: 403, data: null });
+      return false;
+    }
+    fetch(url, {
+      method: msg.method || 'GET',
+      headers: msg.headers || {},
+    })
+      .then(async (r) => {
+        const text = await r.text().catch(() => '');
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { }
+        sendResponse({ ok: r.ok, status: r.status, data });
+      })
+      .catch(() => sendResponse({ ok: false, status: 0, data: null }));
+    return true;
+  }
+
   if (msg.type === 'EXT_FETCH_LYRICS') {
     resolveLyrics(msg.provider, msg.title, msg.artist)
       .then((res) => sendResponse(res))
       .catch(() => sendResponse({ ok: false, candidates: [] }));
+    return true;
+  }
+
+  if (msg.type === 'EXT_FETCH_MUSIC_VIDEO') {
+    resolveMusicVideo(msg.title, msg.artist)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, url: '' }));
     return true;
   }
 

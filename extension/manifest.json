@@ -33,7 +33,9 @@
     "https://music.163.com/*",
     "https://api.lyrics.ovh/*",
     "https://p.scdn.co/*",
-    "https://i.scdn.co/*"
+    "https://i.scdn.co/*",
+    "https://itunes.apple.com/*",
+    "https://*.itunes.apple.com/*"
   ],
   "background": {
     "service_worker": "background.js"

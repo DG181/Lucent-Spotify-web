@@ -460,6 +460,17 @@ class MainActivity : WryActivity() {
         val cookies = CookieManager.getInstance()
         cookies.setAcceptCookie(true)
         cookies.setAcceptThirdPartyCookies(webView, true)
+        try {
+            val closedDate = "2026-12-01T00:00:00.000Z"
+            val consentVal = "isGpcEnabled=0&datestamp=Tue+Dec+01+2026+00:00:00+GMT+0000&version=202405.1.0&browserGpcFlag=0&isIABGlobal=false&hosts=&consentId=lucent-preseed&interactionCount=1&isAnonUser=1&landingPath=NotLandingPage&groups=s00%3A1%2Cf00%3A1%2Cm00%3A1%2Ct00%3A1%2Ci00%3A1"
+            for (domain in listOf("https://open.spotify.com", "https://accounts.spotify.com")) {
+                if ((cookies.getCookie(domain) ?: "").contains("OptanonAlertBoxClosed").not()) {
+                    cookies.setCookie(domain, "OptanonAlertBoxClosed=$closedDate; Domain=.spotify.com; Path=/; Secure; SameSite=Lax; Max-Age=31536000")
+                    cookies.setCookie(domain, "OptanonConsent=$consentVal; Domain=.spotify.com; Path=/; Secure; SameSite=Lax; Max-Age=31536000")
+                }
+            }
+            cookies.flush()
+        } catch (_: Exception) { }
         webView.setBackgroundColor(Color.BLACK)
         webView.overScrollMode = WebView.OVER_SCROLL_NEVER
         webView.isVerticalScrollBarEnabled = false
@@ -4073,6 +4084,7 @@ class MainActivity : WryActivity() {
             val isSpotifyAdEndpoint =
                 (host.endsWith("spclient.spotify.com") || host == "spclient.wg.spotify.com") &&
                     (lower.contains("/ads/") || lower.contains("/ad-logic/") || lower.contains("/ads-") ||
+                     lower.contains("/ad-break") || lower.contains("/ads-config") ||
                      lower.contains("/sponsored-playlist/") || lower.contains("/sponsorship") || lower.contains("/ad-play"))
             if (isSpotifyAdEndpoint) return true
             if (host.startsWith("adeventmetrics") || host.startsWith("adeventtracker") ||
@@ -4091,8 +4103,29 @@ class MainActivity : WryActivity() {
                 lower.contains("rubiconproject.com")
         }
 
+        private fun isCookieConsentUrl(url: String): Boolean {
+            val lower = url.lowercase()
+            val host = try { Uri.parse(lower).host ?: "" } catch (_: Exception) { "" }
+            if (host == "cdn.cookielaw.org" || host.endsWith(".cookielaw.org")) return true
+            if (host == "geolocation.onetrust.com" || host == "optanon.blob.core.windows.net") return true
+            return lower.contains("/otsdkstub") || (host.contains("onetrust") && lower.contains("/consent"))
+        }
+
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val url = request.url?.toString() ?: ""
+            if (isCookieConsentUrl(url)) {
+                return WebResourceResponse(
+                    "application/javascript",
+                    "UTF-8",
+                    200,
+                    "OK",
+                    mapOf(
+                        "Access-Control-Allow-Origin" to "*",
+                        "Cache-Control" to "public, max-age=3600"
+                    ),
+                    ByteArrayInputStream("/* blocked consent */".toByteArray(StandardCharsets.UTF_8))
+                )
+            }
             if (isAdAudioHostUrl(url)) {
                 // Refused like BlockedByClient so Harmony immediately emits jssdk_playback_error and advances past the ad.
                 return WebResourceResponse(
@@ -4180,6 +4213,12 @@ class MainActivity : WryActivity() {
             inner.onPageFinished(view, url)
             activity.syncDisplayRefreshRate(true)
             activity.dispatchPendingDeepLink()
+            try {
+                view.evaluateJavascript(
+                    "(function(){try{var s=document.getElementById('mp-cookie-hide-style');if(!s&&document.head){s=document.createElement('style');s.id='mp-cookie-hide-style';s.textContent='#onetrust-consent-sdk,#onetrust-banner-sdk,.onetrust-pc-dark-filter,[id^=\"onetrust-\"]{display:none!important;visibility:hidden!important;pointer-events:none!important;}';document.head.appendChild(s);}var b=document.getElementById('onetrust-accept-btn-handler');if(b)b.click();var sdk=document.getElementById('onetrust-consent-sdk');if(sdk)sdk.remove();}catch(e){}})();",
+                    null
+                )
+            } catch (_: Exception) { }
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {

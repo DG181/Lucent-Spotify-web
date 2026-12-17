@@ -5,7 +5,17 @@
   if (window.location && window.location.hostname !== 'open.spotify.com') return;
   if (window.AndroidMedia) return;
 
-  window.__MP_DESKTOP_EXT__ = true;
+  const isMobileExt = Boolean(
+    (navigator.userAgentData && navigator.userAgentData.mobile) ||
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(navigator.userAgent || '') ||
+    (typeof window.innerWidth === 'number' && window.innerWidth <= 820 && (navigator.maxTouchPoints || 0) > 0)
+  );
+  window.__MP_MOBILE_EXT__ = isMobileExt;
+  window.__MP_DESKTOP_EXT__ = !isMobileExt;
+  window.__mpExtFetchJson = async (url, headers = {}) => {
+    const res = await callBackground({ type: 'EXT_FETCH_JSON', url, headers }, 10000);
+    return res && res.ok ? res.data : null;
+  };
 
   const CHANNEL = '__LCT_EXT__';
   const LS_PREFIX = 'mp_ext_cache_';
@@ -259,6 +269,14 @@
         artist,
       }, 8000);
       window.__mpOnLyricsResult?.(callbackId, JSON.stringify(res || { ok: false, candidates: [] }));
+    },
+
+    async fetchMusicVideoFromFreeSources(title, artist) {
+      return await callBackground({
+        type: 'EXT_FETCH_MUSIC_VIDEO',
+        title,
+        artist,
+      }, 7000);
     },
 
     scanLocalAudioFiles(callbackId) {

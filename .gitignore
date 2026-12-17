@@ -1,6 +1,12 @@
 # Rust build artifacts
 target/
 
+# Distribution & installer binaries (upload via GitHub Releases instead)
+dist/
+
+# Chrome extension generated ruleset cache
+extension/_metadata/
+
 # Android / Gradle build outputs & local SDK paths
 android/.gradle/
 android/build/

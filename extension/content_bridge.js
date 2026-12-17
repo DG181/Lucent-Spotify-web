@@ -16,6 +16,14 @@
   const pendingPopupCmds = new Map();
   let cmdSeq = 0;
 
+  function hasValidContext() {
+    try {
+      return typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
   function postToMain(type, payload = {}) {
     try {
       window.postMessage({ channel: CHANNEL, from: 'isolated', type, ...payload }, window.location.origin);
@@ -23,8 +31,10 @@
   }
 
   async function hydrateFromExtensionStorage() {
+    if (!hasValidContext()) return;
     try {
       const data = await chrome.storage.local.get(STORAGE_KEYS);
+      if (!hasValidContext()) return;
       postToMain('EXT_INIT_STATE', {
         data,
         icons: {
@@ -44,14 +54,23 @@
 
     if (msg.type === 'EXT_RPC') {
       const rpcId = msg.rpcId;
-      chrome.runtime.sendMessage(msg.payload, (response) => {
-        const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
-        postToMain('EXT_RPC_RES', {
-          rpcId,
-          ok: !err,
-          response: err ? { ok: false, error: err } : response,
+      if (!hasValidContext()) {
+        postToMain('EXT_RPC_RES', { rpcId, ok: false, response: { ok: false, error: 'Extension updated — please refresh tab' } });
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage(msg.payload, (response) => {
+          let err = null;
+          try { err = chrome.runtime?.lastError ? chrome.runtime.lastError.message : null; } catch { err = 'Extension context invalidated'; }
+          postToMain('EXT_RPC_RES', {
+            rpcId,
+            ok: !err,
+            response: err ? { ok: false, error: err } : response,
+          });
         });
-      });
+      } catch (e) {
+        postToMain('EXT_RPC_RES', { rpcId, ok: false, response: { ok: false, error: e?.message || 'Extension context invalidated' } });
+      }
       return;
     }
 
@@ -63,15 +82,19 @@
     }
 
     if (msg.type === 'EXT_UI_STATE_SYNC' && msg.state) {
-      chrome.storage.local.set({ mp_ext_state_v1: msg.state }).catch(() => { });
-      chrome.runtime.sendMessage({
-        type: 'EXT_TOGGLE_ADBLOCK',
-        enabled: msg.state.adBlock !== false,
-      }, () => { void chrome.runtime.lastError; });
+      if (!hasValidContext()) return;
+      try { chrome.storage?.local?.set({ mp_ext_state_v1: msg.state }).catch(() => { }); } catch { }
+      try {
+        chrome.runtime.sendMessage({
+          type: 'EXT_TOGGLE_ADBLOCK',
+          enabled: msg.state.adBlock !== false,
+        }, () => { try { void chrome.runtime?.lastError; } catch { } });
+      } catch { }
     }
   });
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  try {
+    if (hasValidContext()) chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
     if (msg.type === 'POPUP_CMD' || msg.type === 'POPUP_GET_STATE') {
       const cmdId = `c_${++cmdSeq}`;
@@ -96,4 +119,5 @@
     }
     return false;
   });
+  } catch { }
 })();

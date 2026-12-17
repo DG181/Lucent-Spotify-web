@@ -42,6 +42,39 @@ pub fn is_allowed_spotify_navigation(raw_url: &str) -> bool {
     host == ALLOWED_ROOT_DOMAIN || host.ends_with(".spotify.com")
 }
 
+/// Allowed HTTPS hosts for the desktop extension bridge (Spotify APIs, lyrics, music videos).
+const ALLOWED_BRIDGE_HOSTS: &[&str] = &[
+    "lrclib.net",
+    "lyrics.kugou.com",
+    "music.163.com",
+    "api.lyrics.ovh",
+    "itunes.apple.com",
+];
+
+/// Returns `true` for HTTPS URLs permitted through the desktop extension fetch bridge.
+pub fn is_allowed_bridge_fetch(raw_url: &str) -> bool {
+    if is_allowed_spotify_navigation(raw_url) {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if !matches!(parsed.port(), None | Some(443)) {
+        return false;
+    }
+    let Some(Host::Domain(domain)) = parsed.host() else {
+        return false;
+    };
+    let host = domain.to_ascii_lowercase();
+    if host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    ALLOWED_BRIDGE_HOSTS.contains(&host.as_str()) || host.ends_with(".itunes.apple.com")
+}
+
 /// Formats the browser's native window title from the active document title.
 pub fn format_window_title(document_title: &str) -> String {
     let trimmed = document_title.trim();
@@ -49,7 +82,8 @@ pub fn format_window_title(document_title: &str) -> String {
         return DEFAULT_WINDOW_TITLE.to_string();
     }
 
-    if trimmed.to_ascii_lowercase().contains(ALLOWED_ROOT_DOMAIN.trim_end_matches(".com")) {
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains(ALLOWED_ROOT_DOMAIN.trim_end_matches(".com")) || low.contains("lucent") {
         trimmed.to_string()
     } else {
         format!("{trimmed} — {DEFAULT_WINDOW_TITLE}")
@@ -152,6 +186,10 @@ mod tests {
         assert_eq!(format_window_title(""), "Spotify");
         assert_eq!(format_window_title("   "), "Spotify");
         assert_eq!(
+            format_window_title("Lucent"),
+            "Lucent"
+        );
+        assert_eq!(
             format_window_title("Spotify – Web Player: Music for everyone"),
             "Spotify – Web Player: Music for everyone"
         );
@@ -159,5 +197,18 @@ mod tests {
             format_window_title("Bohemian Rhapsody • Queen"),
             "Bohemian Rhapsody • Queen — Spotify"
         );
+    }
+
+    #[test]
+    fn validates_bridge_fetch_urls() {
+        assert!(is_allowed_bridge_fetch("https://spclient.wg.spotify.com/user-profile-view/v3/profile/123"));
+        assert!(is_allowed_bridge_fetch("https://lrclib.net/api/get?track_name=a"));
+        assert!(is_allowed_bridge_fetch("https://lyrics.kugou.com/search?keyword=test"));
+        assert!(is_allowed_bridge_fetch("https://music.163.com/api/search/get"));
+        assert!(is_allowed_bridge_fetch("https://api.lyrics.ovh/v1/a/b"));
+        assert!(is_allowed_bridge_fetch("https://itunes.apple.com/search?term=test"));
+        assert!(!is_allowed_bridge_fetch("http://lrclib.net/api/get"));
+        assert!(!is_allowed_bridge_fetch("https://evil.com/steal"));
+        assert!(!is_allowed_bridge_fetch("file:///C:/Windows/win.ini"));
     }
 }

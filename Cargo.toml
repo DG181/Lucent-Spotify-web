@@ -9,8 +9,14 @@ name = "spotify_browser"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "spotify-browser"
+name = "spotify"
 path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
 
 [dependencies]
 dirs = "6.0"
